@@ -1,0 +1,41 @@
+{
+  "_comment": "合并进 ~/.claude/settings.json 的 hooks 段。CC 与 pi 共用这份注册；路径用 $HOME，跨机器可移植。merge 时不要覆盖 settings.json 的其它键。",
+  "hooks": {
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/.pi/agent/hooks/hook.sh\" honesty_gate",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/.pi/agent/hooks/hook.sh\" write_guard",
+            "timeout": 25
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$HOME/.pi/agent/hooks/hook.sh\" subagent_gate",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}
