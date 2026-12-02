@@ -1,6 +1,6 @@
 # pi / Claude Code 用户级 hooks 与扩展（公共子集）
 
-本仓是 [ai-toolkit] 私有仓的 `public/` 子目录导出，只包含可以公开的部分：
+本仓是 ai-toolkit 私有仓的 `public/` 子目录导出，只包含可以公开的部分：
 诚实话闸门、几个 pi 扩展、两个通用技能和一个小工具。
 私有偏好、VPN 自动化、版本锁定补丁、机器清单不在本仓。
 
@@ -36,7 +36,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File check.ps1
 
 ## 可选依赖
 
-- `auto-allow.up` 只有在装了 `@gotgenes/pi-permission-system` 并配置
+- `auto-allow.ts` 只有在装了 `@gotgenes/pi-permission-system` 并配置
   `authorizerChain: ["allow-all"]` 时才生效；没有它时这个扩展静默不工作。
 - `claude-skill-alias` 假定技能在 `~/.claude/skills/` 下，按 `SKILL.md` 的
   `name` 建 `/别名`。
