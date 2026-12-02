@@ -23,10 +23,13 @@
 ```powershell
 git clone <本仓 URL> ai-toolkit-public
 cd ai-toolkit-public
-powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -DryRun   # 先看
-powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File check.ps1
+.\install.cmd -DryRun   # 先看
+.\install.cmd
+.\check.cmd
 ```
+
+`install.cmd` 只是 `powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1` 的包装，
+给 Restricted 执行策略用（本机 PowerShell 5.1 默认就是 Restricted）。
 
 `install.ps1` 不删除任何东西：已存在的真实目录/文件重命名为 `<名字>.bak-<时间戳>`。
 目录用 junction、散文件用 hardlink，都不需要管理员；hardlink 失败时退回复制。

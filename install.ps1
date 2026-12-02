@@ -20,8 +20,8 @@
     只打印将要做什么。
 
 .EXAMPLE
-    powershell -NoProfile -File install.ps1 -DryRun
-    powershell -NoProfile -File install.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -DryRun
+    powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
 #>
 [CmdletBinding()]
 param(
@@ -70,4 +70,4 @@ Say '  2. 闸门需要 bash 与 Python 3.10+（hooks/*.py 用标准库，无第�
 Say '  3. auto-allow.ts 只有在装了 @gotgenes/pi-permission-system 并配置 authorizerChain 时才生效；'
 Say '     详见本仓 README 的「可选依赖」。'
 Say ''
-Say '装完跑一次：powershell -NoProfile -File check.ps1'
+Say '装完跑一次：check.cmd（或 powershell -NoProfile -ExecutionPolicy Bypass -File check.ps1）'
