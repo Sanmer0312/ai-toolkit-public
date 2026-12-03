@@ -3,6 +3,10 @@
 //
 //   node mm.mjs new      a.mm --from outline.md   # 大纲 → .mm（批量导入）
 //   node mm.mjs tree     a.mm                     # 打印整棵树（带节点 ID）
+//   node mm.mjs path     a.mm                     # 全路径（祖先链 / …）+ ID
+//   node mm.mjs links    a.mm                     # 节点链接清单 + 断链校验
+//   node mm.mjs stat     a.mm                     # 形状体检：深度/节点数/占位/重复兄弟
+//   node mm.mjs lint     a.mm --need "职责,输入输出" --at 2   # 契约校验：该层节点子类是否齐
 //   node mm.mjs leaves   a.mm                     # 列出叶子节点（可补写的候选）
 //   node mm.mjs slots    a.mm                     # 列出带「待补/TODO」标记的节点
 //   node mm.mjs check    a.mm                     # 合法性校验（正则扫描 vs 独立 XML 解析）
@@ -13,7 +17,7 @@
 //
 // set / add 会自动快照；写后校验失败则自动回滚并退出码 1。
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, statSync, copyFileSync } from "node:fs";
-import { dirname, join, basename } from "node:path";
+import { dirname, join, basename, resolve, isAbsolute } from "node:path";
 import { execFileSync } from "node:child_process";
 
 const KEEP_SNAPSHOTS = 20;
@@ -59,9 +63,11 @@ function scan(xml) {
     const tag = xml.slice(m.index, i + 1);
     const id = (tag.match(/\bID="([^"]*)"/) || [])[1];
     const text = (tag.match(/\bTEXT="([^"]*)"/) || [])[1];
+    const link = (tag.match(/\bLINK="([^"]*)"/) || [])[1];
     const node = {
       id,
       text: text === undefined ? "" : unesc(text),
+      link: link === undefined ? null : unesc(link),
       start: m.index,
       tagEnd: i + 1,
       selfClose: /\/>$/.test(tag),
@@ -181,6 +187,14 @@ function within(n, root, parent) {
 // ---------- 命令 ----------
 if (cmd === "new") {
   const src = arg("--from") ?? "outline.md";
+  const force = process.argv.includes("--force");
+  if (existsSync(file) && !force) {
+    console.error(`${file} 已存在，拒绝覆盖。`);
+    console.error(`重建会重新生成全部节点 ID，其它图指向本图的链接（file:…#ID_x）会全部失效。`);
+    console.error(`确实要重建：先导出旧图或改名，或加 --force（覆盖前自动快照）。`);
+    process.exit(1);
+  }
+  if (existsSync(file)) console.log(`覆盖前快照 → ${snapshot("new-force")}`);
   const lines = readFileSync(src, "utf8").split(/\r?\n/);
   // 短哈希前缀：中文文件名被 \W 剥光会让多张图都生成 ID__1，这里改用稳定短哈希
   const slug = [...basename(file, ".mm")]
@@ -260,6 +274,118 @@ if (cmd === "new") {
   } else {
     console.log(scoped.map((n) => `${pathOf(n, parent)}\t${n.id}`).join("\n"));
   }
+} else if (cmd === "links") {
+  const { nodes } = scan(load());
+  const withLinks = nodes.filter((n) => n.link);
+  if (!withLinks.length) {
+    console.log("没有节点链接（LINK=…）");
+  } else {
+    let broken = 0;
+    for (const n of withLinks) {
+      const raw = n.link.trim();
+      let status;
+      if (/^(https?:|mailto:|ftp:)/i.test(raw)) {
+        status = "外部链接（跳过校验）";
+      } else {
+        const hash = raw.lastIndexOf("#");
+        const rawPath = hash > 0 ? raw.slice(0, hash) : raw;
+        const targetId = hash > 0 ? raw.slice(hash + 1) : null;
+        let p = decodeURIComponent(rawPath.replace(/^file:\/*/, ""));
+        if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+        const abs = !p ? file : isAbsolute(p) ? p : resolve(dirname(file), p);
+        if (!existsSync(abs)) {
+          status = `断链：文件不存在 ${abs}`;
+          broken++;
+        } else if (targetId) {
+          const target = scan(readFileSync(abs, "utf8")).nodes;
+          if (target.some((x) => x.id === targetId)) status = `OK → ${basename(abs)}#${targetId}`;
+          else {
+            status = `断链：${basename(abs)} 里没有 ${targetId}`;
+            broken++;
+          }
+        } else {
+          status = `OK → ${basename(abs)}（无节点锚点）`;
+        }
+      }
+      console.log(`${n.id}\t${n.text}\t${raw}\t${status}`);
+    }
+    if (broken) {
+      console.log(`\n${broken} 条断链`);
+      process.exitCode = 1;
+    }
+  }
+} else if (cmd === "stat") {
+  const { nodes } = scan(load());
+  const { parent } = buildIndex(nodes);
+  const maxDepth = Number(arg("--max-depth") ?? 5);
+  const maxNodes = Number(arg("--max-nodes") ?? 120);
+  const isParent = new Set(nodes.map((n) => parent.get(n)).filter(Boolean));
+  const root = nodes[0];
+  const branches = nodes.filter((n) => parent.get(n) === root).length;
+  const leaves = nodes.filter((n) => !isParent.has(n));
+  const maxD = Math.max(...nodes.map((n) => n.depth));
+  const deep = nodes.filter((n) => n.depth > maxDepth);
+  const empty = nodes.filter((n) => !n.text.trim());
+  const dots = nodes.filter((n) => /^([.\u2026]{2,}|\u2026)$/.test(n.text.trim()));
+  const todo = nodes.filter((n) => /^(\u5f85\u8865|TODO)/.test(n.text));
+  const seen = new Map();
+  for (const n of nodes) {
+    const p = parent.get(n);
+    if (!p) continue;
+    const key = `${p.id}\u0000${n.text}`;
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+  }
+  const dupSib = [...seen.entries()].filter(([, c]) => c > 1);
+  console.log(`\u8282\u70b9 ${nodes.length}  \u53f6\u5b50 ${leaves.length}  \u4e00\u7ea7\u5206\u652f ${branches}  \u6df1\u5ea6 1..${maxD + 1}`);
+  if (nodes.length > maxNodes) console.log(`! \u8282\u70b9\u8d85\u9884\u7b97\uff08>${maxNodes}\uff09`);
+  if (deep.length) {
+    console.log(`! \u8d85\u6df1 ${deep.length} \u4e2a\uff08>\u7b2c ${maxDepth} \u5c42\uff09\uff1a`);
+    deep.slice(0, 5).forEach((n) => console.log(`    ${n.depth}\t${n.id}\t${n.text}`));
+    if (deep.length > 5) console.log(`    …\u53e6 ${deep.length - 5} \u4e2a`);
+  }
+  if (empty.length) console.log(`! \u7a7a\u6587\u672c ${empty.length} \u4e2a`);
+  if (dots.length) console.log(`· \u5360\u4f4d\u7b26(\u2026) ${dots.length} \u4e2a\uff1a${dots.slice(0, 5).map((n) => n.id).join(", ")}`);
+  if (todo.length) console.log(`· \u5f85\u8865\u6807\u8bb0 ${todo.length} \u4e2a`);
+  if (dupSib.length) console.log(`! \u91cd\u590d\u5144\u5f1f ${dupSib.length} \u7ec4`);
+  if (deep.length || empty.length || dupSib.length || nodes.length > maxNodes) process.exitCode = 1;
+} else if (cmd === "lint") {
+  const need = (arg("--need") ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!need.length) {
+    console.error('\u9700\u8981 --need "\u804c\u8d23,\u8f93\u5165\u8f93\u51fa,\u843d\u70b9\u6587\u4ef6,\u9a8c\u6536\u6807\u51c6"');
+    process.exit(2);
+  }
+  const at = (arg("--at") ?? "2").split(",").map((s) => Number(s.trim()));
+  const { nodes } = scan(load());
+  const { parent, byId } = buildIndex(nodes);
+  const underId = arg("--under");
+  let scope = null;
+  if (underId) {
+    scope = byId.get(underId);
+    if (!scope) {
+      console.error(`找不到 --under 的 ID=${underId}`);
+      process.exit(2);
+    }
+  }
+  const isParent = new Set(nodes.map((n) => parent.get(n)).filter(Boolean));
+  const targets = nodes.filter(
+    (n) => at.includes(n.depth) && isParent.has(n) && (!scope || within(n, scope, parent)),
+  );
+  const norm = (s) => s.replace(/^[-\u2022\s]+/, "").replace(/[:\uff1a]\s*/g, "").trim();
+  const keys = need.map(norm);
+  let bad = 0;
+  for (const t of targets) {
+    const kids = nodes.filter((n) => parent.get(n) === t).map((k) => norm(k.text));
+    const missing = keys.filter((k) => !kids.some((c) => c === k || c.startsWith(k)));
+    if (missing.length) {
+      bad++;
+      console.log(`${t.id}\t${t.text}\t\u7f3a\uff1a${missing.join("\u3001")}`);
+    }
+  }
+  console.log(bad ? `\n${bad}/${targets.length} \u4e2a\u8282\u70b9\u4e0d\u9f50` : `\u5168\u90e8 ${targets.length} \u4e2a\u8282\u70b9\u9f50\u5168`);
+  if (bad) process.exitCode = 1;
 } else if (cmd === "check") {
   process.exit(check().ok ? 0 : 1);
 } else if (cmd === "snapshot") {
@@ -334,6 +460,6 @@ if (cmd === "new") {
   }
   console.log(`${cmd === "set" ? "改文字" : "加子节点"} → ${id} : ${text}  (快照 ${snap})`);
 } else {
-  console.log("用法: node mm.mjs {new|tree|leaves|slots|path|check|snapshot|snapshots|set|add} file.mm [--under ID_x] [...]");
+  console.log("用法: node mm.mjs {new|tree|path|leaves|slots|links|stat|lint|check|snapshot|snapshots|set|add} file.mm [--under ID_x] [...]");
   process.exit(2);
 }

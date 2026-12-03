@@ -32,6 +32,9 @@ node $MM leaves   图.mm                      # 叶子节点（可补写的位�
 node $MM leaves   图.mm --under ID_x         # 只看某个节点以下的子树
 node $MM slots    图.mm                      # 只列带「待补/TODO」的节点
 node $MM check    图.mm                      # 合法性：正则扫描 vs 独立 XML 解析
+node $MM stat     图.mm                      # 形状体检：深度/预算/占位/重复兄弟
+node $MM links    图.mm                      # 节点链接 + 断链校验
+node $MM lint     图.mm --need "职责,输入输出,落点文件,验收标准" --at 2 [--under ID_x]
 node $MM set      图.mm --id ID_x --text "新文字"
 node $MM add      图.mm --id ID_x --text "新子节点"
 node $MM new      图.mm --from 大纲.md       # 标题/列表 → .mm（批量导入）
@@ -57,6 +60,16 @@ node $MM snapshots 图.mm                     # 列快照（保留最近 20 份�
 3. **用户没存盘不写**；写完让他立即「文件 → 重新载入」，否则他内存里还是旧版本，一保存就覆盖。
 4. **加节点用 `add`**，不要把一整句塞进一个节点；一层一个意思，图才读得动。
 5. **来源写成子节点**（`add --id … --text "来源：<URL>"`）。备注字段（richcontent）本脚本不改，别承诺。
+
+## 体检与契约校验
+
+- `stat`：节点数（默认预算 120，`--max-nodes` 改）、深度（默认上限第 5 层，`--max-depth` 改）、
+  占位符 `…`、空文本、重复兄弟。超预算 / 超深 / 重复兄弟 → 退出码 1。
+- `links`：把节点 `LINK=` 解成「文件#节点锚点」逐个校验，外部网址跳过；断链 → 退出码 1。
+  拆成多图之后，总图指向各系统图的链接靠它兜底。
+- `lint --need`：查 `--at` 那一层（根算 0）上**有子节点**的节点，子类是否齐全；`--under ID_x` 只看一支。
+  派单前跑一次，缺类的模块不派。
+- `new` 不覆盖已有文件；确实要重建加 `--force`（会先快照，但节点 ID 全换，指向本图的链接会失效）。
 
 ## 补写内容（用户只给大纲时）
 
