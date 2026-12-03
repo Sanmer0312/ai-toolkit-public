@@ -15,6 +15,10 @@
 3. **不注入状态来"继续"。** 需要 `teleport()`、直接写血、手动补功法才能往下走的地方，**逐条写明"这不是玩家能做的动作"**，并把那一段标成 `NOT ASSESSED`。不要因为它"过了"就算过。
 4. **不解释，只记录。** 「这里有个问题，但我猜是因为…」——猜的部分删掉，留 `path:line` 和现象。
 5. **不覆盖别人的证据。** 截图与日志写进 `production/qa/evidence/observe-<日期>/`（或项目约定目录），带自己的名字。
+6. **报告有两份落点。** 项目台账一份（如 `production/queue/.../OBSERVE-REPORT.md`），
+   `.fleet/<run>/<observer-name>/REPORT.md` 一份（末行 `STATUS: DONE`）。
+   后者是 `fleet report` 唯一会读的位置；只写前者，调度就会拿到
+   `no report at …`，还得人工找——实测踩过。
 
 工具层面可以只给 `read`/`bash`/`grep`/`find`/`ls`（没有 `edit`/`write`），但**这不是沙箱**——`bash` 一样能改文件。约定才是约束。
 

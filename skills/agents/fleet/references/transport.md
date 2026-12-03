@@ -19,7 +19,7 @@
 ```
 isPromptRunning      true = 有一轮在跑
 isStreaming          流式输出中
-pendingMessageCount  排队中的消息数
+pendingMessageCount  排队中的消息数（= steering + followUp，别再加一遍队列长度）
 queuedMessages       { steering: [...], followUp: [...] }
 messageCount         会话消息数（冷启动后可能先是 0，别拿它当"没跑"）
 contextUsage         { percent, contextWindow, tokens }
@@ -28,39 +28,74 @@ sessionFile          会话文件绝对路径
 
 **没有 `disposition` 字段。** `prompt` 的应答是 `data: null`；"排队了吗"只能看 `get_state`。
 
+`awaitingInputSessionIds` 对应 pi-web 的 UI 请求（权限/选择弹窗），**不是**"工人提问后停回合"。工人停回合就是 `idle`，判断它卡在哪要读 `REPORT.md` / `QUESTIONS.md`。
+
 ## 命令
 
 | 命令 | 底层 | 读什么 |
 |---|---|---|
+| `fleet init <run>` | 建 `.fleet/<run>/`，写 `.fleet/RUN` | 之后本仓默认用这个 run |
+| `fleet run` | 无请求 | 打印 `root` / `run`（含来源）/ `state` |
 | `fleet new <name> --cwd <path>` | `POST /api/agent/new {type:"ensure_session"}` | 打印 session id；不产生模型调用 |
 | `fleet new <name> --worktree <branch> [--base <ref>]` | 先 `git worktree add`，再 ensure_session | 工作树路径与分支 |
-| `fleet dispatch <name> … --file TASK.md` | new + prompt，一次调用 | `accepted (running=… pending=…)` |
+| `fleet new <name> … --force` | 同 worktree、新会话 | 上一轮的会话留在侧栏，登记表换到新 id |
+| `fleet dispatch <name> … --file TASK.md` | 未登记：new + prompt；**已登记：直接 prompt** | `accepted (running=… pending=… ctx=…)`；`--file` 会被复制成 `<worker>/TASK.md` |
 | `fleet send <name> --file\|--message` | `POST … {type:"prompt"}` | 同上；忙时 `pending` 会涨 |
 | `fleet steer <name> --file\|--message` | `{type:"steer"}` | 当前工具跑完后、下次模型调用前送到 |
 | `fleet follow-up <name>` | `{type:"follow_up"}` | 没有工具调用、没有 steer 时才送 |
 | `fleet abort <name>` | `{type:"abort"}` | 停当前这一轮，会话还在 |
-| `fleet status [--json]` | `GET /api/agent/running` + 登记表 | `running` / `awaiting` / `idle` |
-| `fleet watch [--interval 15] [--max 3600]` | 同上，轮询 | 有槽位就退出并打印 `SLOT_FREE` / `SLOT_AWAITING` |
-| `fleet report <name> [--lines 60]` | 读 `REPORT.md` | 没有 `STATUS:` 行会打印 `NO STATUS LINE — treat as NOT ASSESSED` |
-| `fleet list` / `fleet forget <name>` | 登记表 | `forget` 只删登记，不删会话 |
+| `fleet status [--json] [--context]` | `GET /api/agent/running` + 登记表 + 各 `REPORT.md` | `running` / `awaiting` / `idle`，最后一版 STATUS，`~` 表示比派活旧 |
+| `fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]` | 同上，轮询 | 有槽位就退出并打印 `SLOT_FREE` / `SLOT_IDLE_NO_REPORT` / `SLOT_AWAITING` |
+| `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + STATUS；见下 |
+| `fleet report --path <file>` | 读任意文件 | 不需要登记，用来读旧台账或写在别处的报告 |
+| `fleet list` / `fleet forget <name>` | 登记表 | `forget` 只删登记，不删会话、不删目录、不删 worktree |
+
+`report` 的输出选项：
+
+| 选项 | 输出 |
+|---|---|
+| 无 | 头 25 行 + 省略提示 + STATUS |
+| `--lines N` | 头 N 行 |
+| `--tail N` | 末 N 行 |
+| `--grep <re>` | 匹配行 + 行号 |
+| `--status-only` | `名字 <TAB> 状态 <TAB> 行数 <TAB> 路径` |
+| `--path <file>` | 换文件；没有 `STATUS:` 行会打印 `NO STATUS LINE — treat as NOT ASSESSED` |
 
 退出码：`0` 正常 · `1` 失败 · `2` watch 超时 · `3` 连不上 pi-web · `64` 用法错误。
 
 ## 状态放在哪
 
-`--root <dir>`（默认当前目录）下的 `.fleet/`：
+一个 run 一个目录：
 
 ```
-.fleet/fleet.json        名字 → sessionId、cwd、branch、最近一次 send 的状态
-.fleet/w/<name>/         TASK.md / REPORT.md / QUESTIONS.md / ANSWERS.md
+.fleet/RUN                    # 可选，`fleet init` 写
+.fleet/<run>/fleet.json       # 名字 → sessionId、cwd、branch、lastSentAt、lastState
+.fleet/<run>/<name>/          # TASK.md / REPORT.md / QUESTIONS.md / ANSWERS.md
 ```
 
-`.fleet/.gitignore` 只忽略 `fleet.json`（机器本地）。`w/` 下的 TASK 与 REPORT 是审计线索，按项目习惯决定入不入库。
+`run` 的解析顺序：`--run` → `$FLEET_RUN` → `.fleet/RUN` → `PI_SESSION_ID` 前 8 位 → `default`。`--state-dir` 直接指定整个目录，优先于以上全部。
+
+`.fleet/.gitignore`（不存在时创建）忽略 `RUN` 与 `*/fleet.json`；`<run>/.gitignore` 忽略 `fleet.json`。项目想整目录不入库，把 `.fleet/.gitignore` 改成 `*` 即可，脚本不会覆盖已存在的文件。
+
+早期版本的 `.fleet/w/<name>/` 是平铺布局，新脚本不读它；旧报告用 `fleet report --path <文件>` 看。
+
+## 槽位判据
+
+`watch` 不只看 `running` 集合，还要回答"这一单做完了吗"：
+
+| 条件 | 结论 |
+|---|---|
+| 从没派过活（`lastSentAt` 为空） | 不是槽位 |
+| `REPORT.md` 的 mtime 晚于 `lastSentAt` | 槽位，立刻退出（`SLOT_FREE`，带 STATUS） |
+| 空闲持续 ≥ `--settle` 秒且没有新报告 | 槽位，但标 `SLOT_IDLE_NO_REPORT`——可能是崩了，先查 `git status` |
+| `awaitingInputSessionIds` 命中 | `SLOT_AWAITING`，有人在等 UI 弹窗 |
+
+`--only a,b` 限定本次关注的工人；`--max` 到期退出码 2。
 
 ## 三个已知边界
 
 1. **空闲回收。** 会话空闲超过 `PI_WEB_IDLE_TIMEOUT_MS`（默认 10 分钟）会被释放；下一次 `send` 冷启动。派活不受影响，但"后台任务 + `bg_wait`"的唤醒依赖进程活着——**未实测**，见 SKILL.md 的落地必测项。
-2. **并发。** 这里没有"每父会话子代理上限"，限制变成了机器：3 个 Godot 实例、磁盘、内存。工人数按"同时能跑几个重命令"定，不按模型能力定。
+2. **并发。** 这里没有"每父会话子代理上限"，限制变成了机器：3 个引擎实例、磁盘、内存。工人数按"同时能跑几个重命令"定，不按模型能力定。
 3. **工作树卫生。** 一个工人一个 worktree；`git worktree list` 定期看，`fleet forget` 之后记得 `git worktree remove`（`forget` 不动文件系统）。
 
 ## 没有 pi-web 时的回退
@@ -72,7 +107,7 @@ pi -p --session-id w01 --no-context-files "<TASK 内容>"
 # 续跑：同一个 --session-id
 ```
 
-判定用哪条：**要并发跑引擎、要看进度、要中途纠偏 → pi-web；一次性、无人值守、机器要腾出来 → pi -p。** 两条不要混着用同一个 `.fleet/fleet.json`。
+判定用哪条：**要并发跑引擎、要看进度、要中途纠偏 → pi-web；一次性、无人值守、机器要腾出来 → pi -p。** 两条不要混着用同一个 run 目录。
 
 ## 变更检测
 

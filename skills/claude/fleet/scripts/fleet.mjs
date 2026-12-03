@@ -14,19 +14,26 @@
  *
  * These routes are pi-web's internal contract, not a public API. `--dry-run`
  * prints the exact request so a shape change is visible before anything runs.
+ *
+ * State layout (one directory per dispatcher run, so two runs never share a registry):
+ *
+ *   .fleet/RUN                 optional pointer written by `fleet init <run>`
+ *   .fleet/<run>/fleet.json    name -> sessionId (machine-local, gitignored)
+ *   .fleet/<run>/<name>/       TASK.md / REPORT.md / QUESTIONS.md / ANSWERS.md
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 const EXIT = { OK: 0, FAIL: 1, TIMEOUT: 2, NOSERVER: 3, USAGE: 64 };
 const DEFAULT_URL = process.env.PI_WEB_URL || "http://127.0.0.1:30141";
+const RESERVED = new Set(["fleet.json", "RUN", ".gitignore"]);
 
 // ---------------------------------------------------------------- args
 
 const COMMANDS = new Set([
-  "new", "send", "steer", "follow-up", "abort", "dispatch",
+  "init", "run", "new", "send", "steer", "follow-up", "abort", "dispatch",
   "status", "watch", "report", "list", "forget", "help",
 ]);
 
@@ -52,16 +59,88 @@ function intFlag(value, fallback) {
   return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
+function nonNegativeIntFlag(value, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+function listFlag(value) {
+  if (typeof value !== "string") return null;
+  const names = value.split(",").map((part) => part.trim()).filter(Boolean);
+  return names.length ? names : null;
+}
+
+function localStamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
+    + `-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+// ---------------------------------------------------------------- names
+
+/** A run name or a worker name becomes a directory component. Allow CJK, forbid
+ *  anything that can escape the run directory or confuse the protocol files. */
+function assertName(value, what) {
+  const name = String(value ?? "").trim();
+  if (!name) fail(`missing ${what}`);
+  if (/[\\/:*?"<>|]/.test(name) || name.includes("..") || name.startsWith(".")) {
+    fail(`invalid ${what} "${name}": no path separators, "..", or leading dot`);
+  }
+  if (RESERVED.has(name)) fail(`invalid ${what} "${name}": reserved file name`);
+  return name;
+}
+
 // ---------------------------------------------------------------- config
+
+function readRunPointer(dotFleet) {
+  const path = join(dotFleet, "RUN");
+  if (!existsSync(path)) return null;
+  try {
+    const value = readFileSync(path, "utf8").trim();
+    return value ? assertName(value, "run name in .fleet/RUN") : null;
+  } catch (error) {
+    fail(`cannot read ${path}: ${error.message}`);
+  }
+}
+
+/** Resolve where this run's state lives. Order matters:
+ *    --state-dir  >  --run  >  $FLEET_RUN  >  .fleet/RUN  >  PI_SESSION_ID  >  legacy flat > "default"
+ *  The PI_SESSION_ID step is what keeps two dispatcher sessions from sharing one
+ *  registry — a stale registration from yesterday's run can no longer look like
+ *  a free slot today. */
+function resolveStateDir(root, flags) {
+  const dotFleet = join(root, ".fleet");
+  const explicitDir = typeof flags["state-dir"] === "string" ? flags["state-dir"] : null;
+  if (explicitDir) {
+    const stateDir = resolve(root, explicitDir);
+    return { stateDir, run: basename(stateDir), source: "--state-dir" };
+  }
+  const runFlag = typeof flags.run === "string" ? flags.run : null;
+  const named = runFlag ?? process.env.FLEET_RUN ?? null;
+  if (named) {
+    const run = assertName(named, "run name");
+    return { stateDir: join(dotFleet, run), run, source: runFlag ? "--run" : "FLEET_RUN" };
+  }
+  const pointed = readRunPointer(dotFleet);
+  if (pointed) return { stateDir: join(dotFleet, pointed), run: pointed, source: ".fleet/RUN" };
+  const sessionId = String(process.env.PI_SESSION_ID || "").replace(/[^A-Za-z0-9]/g, "");
+  if (sessionId) {
+    const run = sessionId.slice(0, 8);
+    return { stateDir: join(dotFleet, run), run, source: "PI_SESSION_ID" };
+  }
+  return { stateDir: join(dotFleet, "default"), run: "default", source: "default" };
+}
 
 function loadConfig(flags) {
   const root = resolve(flags.root || process.env.FLEET_ROOT || process.cwd());
-  const stateDir = join(root, flags["state-dir"] || ".fleet");
+  const { stateDir, run, source } = resolveStateDir(root, flags);
   return {
     root,
     stateDir,
+    run,
+    runSource: source,
     registryPath: join(stateDir, "fleet.json"),
-    workersDir: join(stateDir, "w"),
+    workersDir: stateDir,
     url: String(flags.url || DEFAULT_URL).replace(/\/+$/, ""),
     password: flags.password || process.env.PI_WEB_PASSWORD || "",
     dryRun: Boolean(flags["dry-run"]),
@@ -80,9 +159,20 @@ function readRegistry(config) {
 
 function writeRegistry(config, registry) {
   mkdirSync(config.stateDir, { recursive: true });
-  const gitignore = join(config.stateDir, ".gitignore");
-  if (!existsSync(gitignore)) writeFileSync(gitignore, "fleet.json\n", "utf8");
   writeFileSync(config.registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf8");
+  ensureGitignore(config);
+}
+
+/** Keep the machine-local bits out of git, leave the audit trail (TASK/REPORT) in.
+ *  A project that wants `.fleet` fully local can put `*` in the top-level file. */
+function ensureGitignore(config) {
+  const top = join(config.root, ".fleet", ".gitignore");
+  if (!existsSync(top)) {
+    mkdirSync(dirname(top), { recursive: true });
+    writeFileSync(top, "RUN\n*/fleet.json\n", "utf8");
+  }
+  const local = join(config.stateDir, ".gitignore");
+  if (!existsSync(local)) writeFileSync(local, "fleet.json\n", "utf8");
 }
 
 function findWorker(registry, name) {
@@ -110,12 +200,13 @@ async function api(config, method, path, body) {
   }
   let response;
   try {
-    response = await fetch(url, {
+    const request = {
       method,
       headers: { "content-type": "application/json", ...authHeaders(config) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: AbortSignal.timeout(60_000),
-    });
+    };
+    if (body !== undefined) request.body = JSON.stringify(body);
+    response = await fetch(url, request);
   } catch (error) {
     fail(
       `cannot reach pi-web at ${config.url} (${error.message}).\n` +
@@ -163,25 +254,27 @@ function readMessage(flags) {
 
 /** pi-web answers a prompt with { success: true, data: null } — no disposition.
  *  Ask the session itself instead: get_state carries isPromptRunning, the pending
- *  count and both queues (steering, followUp). Never infer queueing from the POST. */
+ *  count and both queues (steering, followUp). Never infer queueing from the POST.
+ *
+ *  `pendingMessageCount` already counts steering + followUp (pi's AgentSession
+ *  getter), so adding the queue lengths again would double it. */
 async function stateOf(config, sessionId) {
   const payload = await api(config, "POST", `/api/agent/${sessionId}`, { type: "get_state" });
   if (payload.dryRun) return null;
   const state = payload.data || {};
-  const queued = state.queuedMessages || {};
   return {
     running: Boolean(state.isPromptRunning),
     streaming: Boolean(state.isStreaming),
-    pending: Number(state.pendingMessageCount || 0)
-      + (Array.isArray(queued.steering) ? queued.steering.length : 0)
-      + (Array.isArray(queued.followUp) ? queued.followUp.length : 0),
+    pending: Number(state.pendingMessageCount || 0),
     messages: Number(state.messageCount || 0),
+    contextPercent: Number(state.contextUsage?.percent ?? Number.NaN),
   };
 }
 
 function stateLabel(state) {
   if (!state) return "accepted";
-  return `running=${state.running} pending=${state.pending} messages=${state.messages}`;
+  const context = Number.isFinite(state.contextPercent) ? ` ctx=${state.contextPercent}%` : "";
+  return `running=${state.running} pending=${state.pending} messages=${state.messages}${context}`;
 }
 
 function git(args, cwd) {
@@ -215,25 +308,110 @@ function ensureWorktree(config, name, flags) {
   return { path, branch };
 }
 
+/** Build the worker's protocol files. A worker that has no QUESTIONS.md cannot
+ *  follow the protocol, and "the dispatcher forgot to create it" is the most
+ *  common way a worker writes its report to the wrong place. */
+function scaffoldWorker(config, name, taskFile) {
+  const dir = join(config.workersDir, name);
+  mkdirSync(dir, { recursive: true });
+  for (const file of ["QUESTIONS.md", "ANSWERS.md"]) {
+    const path = join(dir, file);
+    if (!existsSync(path)) writeFileSync(path, "", "utf8");
+  }
+  if (typeof taskFile === "string" && existsSync(taskFile)) {
+    const target = join(dir, "TASK.md");
+    if (resolve(taskFile) !== resolve(target)) {
+      if (existsSync(target)) {
+        renameSync(target, join(dir, `TASK.prev-${localStamp()}.md`));
+      }
+      writeFileSync(target, readFileSync(taskFile, "utf8"), "utf8");
+    }
+  }
+  return dir;
+}
+
+/** Last `STATUS:` line of a worker's REPORT.md, plus its mtime. A report older
+ *  than the last dispatch belongs to the previous task — callers mark it stale. */
+function reportInfo(config, name) {
+  const path = join(config.workersDir, name, "REPORT.md");
+  if (!existsSync(path)) return { path, status: null, mtimeMs: 0 };
+  try {
+    const text = readFileSync(path, "utf8");
+    const status = text.split(/\r?\n/)
+      .map((line) => line.trim())
+      .findLast((line) => /^STATUS:\s*\S+/.test(line));
+    return {
+      path,
+      status: status ? status.replace(/^STATUS:\s*/, "") : null,
+      mtimeMs: statSync(path).mtimeMs,
+    };
+  } catch {
+    return { path, status: null, mtimeMs: 0 };
+  }
+}
+
+function isFresh(worker, report) {
+  const sentAt = Date.parse(worker.lastSentAt || "");
+  return Number.isFinite(sentAt) && report.mtimeMs > sentAt;
+}
+
+function sessionState(running, awaiting, sessionId) {
+  if (!running.has(sessionId)) return "idle";
+  return awaiting.has(sessionId) ? "awaiting" : "running";
+}
+
 // ---------------------------------------------------------------- commands
+
+function cmdInit(config, name) {
+  const run = assertName(name, "run name");
+  const stateDir = join(config.root, ".fleet", run);
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(config.root, ".fleet", "RUN"), `${run}\n`, "utf8");
+  ensureGitignore({ ...config, stateDir });
+  console.log(`fleet: run "${run}" -> ${stateDir}`);
+  console.log("fleet: .fleet/RUN 已写入 —— 本仓库后续的 fleet 命令默认都用这个 run。");
+  console.log("fleet: 并行开第二个调度会话时用 --run <name> 分开，别共用这个名字。");
+}
+
+function cmdRun(config) {
+  console.log(`fleet: root=${config.root}`);
+  console.log(`fleet: run=${config.run} (from ${config.runSource})`);
+  console.log(`fleet: state=${config.stateDir}`);
+}
+
+function resolveTarget(config, name, flags) {
+  if (typeof flags.worktree !== "string") {
+    const cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : undefined;
+    if (!cwd) fail("give --cwd <path> or --worktree <branch>");
+    if (!existsSync(cwd)) fail(`cwd does not exist: ${cwd}`);
+    return { cwd };
+  }
+  const made = ensureWorktree(config, name, flags);
+  return { cwd: made.path, branch: made.branch };
+}
 
 async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
   if (!name) fail("usage: fleet new <name> --cwd <path> [--worktree <branch>] [--base <ref>]");
+  name = assertName(name, "worker name");
   const known = registry.workers.find((entry) => entry.name === name);
   if (known && !flags.force) {
-    console.log(`fleet: ${name} already registered (session ${known.sessionId}) — use --force to add another`);
+    if (thenPrompt) {
+      // `dispatch` on an already-registered worker means "send this to it".
+      // Silently doing nothing here is how a quickstart ends with zero work in flight.
+      console.log(`fleet: ${name} already registered (session ${known.sessionId}) — dispatching to it`);
+      if (!config.dryRun) scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined);
+      await cmdSend(config, registry, name, thenPrompt, "prompt");
+      return known;
+    }
+    console.log(`fleet: ${name} already registered (session ${known.sessionId}) — use --force for a fresh session`);
+    console.log("fleet: --force reuses the worktree and starts a new session in it (context reset).");
     return known;
   }
-
-  let cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : undefined;
-  let branch;
-  if (typeof flags.worktree === "string") {
-    const made = ensureWorktree(config, name, flags);
-    cwd = made.path;
-    branch = made.branch;
+  if (known && flags.force) {
+    console.log(`fleet: ${name} had session ${known.sessionId} — replacing the registration, old session untouched`);
   }
-  if (!cwd) fail("give --cwd <path> or --worktree <branch>");
-  if (!existsSync(cwd)) fail(`cwd does not exist: ${cwd}`);
+
+  const { cwd, branch } = resolveTarget(config, name, flags);
 
   const payload = await api(config, "POST", "/api/agent/new", { cwd, type: "ensure_session" });
   const sessionId = payload.sessionId || (config.dryRun ? "<session-id>" : undefined);
@@ -243,9 +421,9 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
     name,
     sessionId,
     cwd,
-    ...(branch ? { branch } : {}),
     createdAt: new Date().toISOString(),
   };
+  if (branch) entry.branch = branch;
   const workers = registry.workers.filter((w) => w.name !== name).concat(entry);
   if (config.dryRun) {
     console.log(`[dry-run] would register ${name} in ${config.registryPath}`);
@@ -253,7 +431,7 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
     return entry;
   }
   writeRegistry(config, { ...registry, workers });
-  mkdirSync(join(config.workersDir, name), { recursive: true });
+  scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined);
   console.log(`fleet: ${name} -> session ${sessionId} in ${cwd}`);
 
   if (thenPrompt) {
@@ -273,6 +451,9 @@ async function cmdSend(config, registry, name, flags, type = "prompt") {
   const workers = registry.workers.map((w) =>
     w.name === name ? { ...w, lastSentAt: new Date().toISOString(), lastState: stateLabel(state) } : w);
   writeRegistry(config, { ...registry, workers });
+  if (typeof flags.file === "string") {
+    console.log(`fleet: sent ${relative(config.root, resolve(flags.file)) || flags.file}`);
+  }
 }
 
 async function cmdAbort(config, registry, name) {
@@ -283,71 +464,118 @@ async function cmdAbort(config, registry, name) {
 
 async function cmdStatus(config, registry, flags) {
   const { running, awaiting } = await runningSet(config);
-  const rows = registry.workers.map((worker) => ({
-    name: worker.name,
-    sessionId: worker.sessionId,
-    cwd: worker.cwd,
-    branch: worker.branch || "",
-    state: running.has(worker.sessionId)
-      ? (awaiting.has(worker.sessionId) ? "awaiting" : "running")
-      : "idle",
-    lastState: worker.lastState || "",
-  }));
+  const rows = [];
+  for (const worker of registry.workers) {
+    const report = reportInfo(config, worker.name);
+    const row = {
+      name: worker.name,
+      sessionId: worker.sessionId,
+      cwd: worker.cwd,
+      branch: worker.branch || "",
+      state: sessionState(running, awaiting, worker.sessionId),
+      report: report.status,
+      reportFresh: isFresh(worker, report),
+      lastState: worker.lastState || "",
+    };
+    if (flags.context) {
+      row.contextPercent = (await stateOf(config, worker.sessionId))?.contextPercent ?? null;
+    }
+    rows.push(row);
+  }
 
   if (flags.json) {
-    console.log(JSON.stringify({ workers: rows, serverNow: Date.now() }, null, 2));
+    console.log(JSON.stringify({ run: config.run, stateDir: config.stateDir, workers: rows, serverNow: Date.now() }, null, 2));
     return;
   }
+  console.log(`fleet: run=${config.run} (${config.runSource})  ${config.stateDir}`);
   if (rows.length === 0) {
-    console.log(`fleet: no workers registered under ${config.stateDir}`);
-    console.log(`fleet: pi-web running sessions: ${running.size}`);
+    console.log(`fleet: no workers registered; pi-web running sessions: ${running.size}`);
     return;
   }
   const width = Math.max(...rows.map((r) => r.name.length), 4);
   for (const row of rows) {
+    const staleMark = row.report && !row.reportFresh ? "~" : "";
+    const report = row.report ? `${staleMark}${row.report}` : "-";
+    const context = Number.isFinite(row.contextPercent) ? ` ctx=${row.contextPercent}%` : "";
     console.log(
-      `${row.name.padEnd(width)}  ${row.state.padEnd(8)}  ${row.branch || "-"}  ${row.cwd}`,
+      `${row.name.padEnd(width)}  ${row.state.padEnd(8)}  ${report.padEnd(10)}  ${(row.branch || "-").padEnd(18)}  ${row.cwd}${context}`,
     );
   }
   const busy = rows.filter((r) => r.state === "running").length;
-  console.log(`fleet: ${busy}/${rows.length} running`);
+  console.log(`fleet: ${busy}/${rows.length} running   (~STATUS = report predates the last dispatch)`);
 }
 
 async function cmdWatch(config, registry, flags) {
   const interval = intFlag(flags.interval, 15);
   const max = intFlag(flags.max, 3600);
+  const settle = nonNegativeIntFlag(flags.settle, 45);
+  const only = listFlag(flags.only);
   if (registry.workers.length === 0) fail("nothing to watch: no workers registered");
 
+  let workers = registry.workers;
+  if (only) {
+    const unknown = only.filter((name) => !workers.some((w) => w.name === name));
+    if (unknown.length) console.log(`fleet: --only ignores unknown worker(s): ${unknown.join(", ")}`);
+    workers = workers.filter((w) => only.includes(w.name));
+    if (workers.length === 0) fail(`--only matched no registered worker (have: ${registry.workers.map((w) => w.name).join(", ")})`);
+  }
+
+  console.log(`fleet: run=${config.run} watching ${workers.map((w) => w.name).join(", ")}`);
+  const idleSince = new Map();
   const deadline = Date.now() + max * 1000;
   let lastLine = "";
+
   for (;;) {
     const { running, awaiting } = await runningSet(config);
-    const states = registry.workers.map((worker) => ({
-      name: worker.name,
-      state: running.has(worker.sessionId)
-        ? (awaiting.has(worker.sessionId) ? "awaiting" : "running")
-        : "idle",
-    }));
+    const now = Date.now();
+    const states = workers.map((worker) => {
+      const state = sessionState(running, awaiting, worker.sessionId);
+      const report = reportInfo(config, worker.name);
+      return { worker, state, report, fresh: isFresh(worker, report) };
+    });
 
-    // A worker that is waiting for a decision, or one that has gone idle, is a
-    // slot the dispatcher can act on now — exit and let the caller read its report.
+    // A worker blocked on a pi-web dialog needs a human now, not a report.
     const awaitingWorker = states.find((row) => row.state === "awaiting");
     if (awaitingWorker) {
-      console.log(`[fleet] SLOT_AWAITING ${awaitingWorker.name} (needs a steer or an answer)`);
-      return EXIT.OK;
-    }
-    const idleWorker = states.find((row) => row.state === "idle");
-    if (idleWorker) {
-      console.log(`[fleet] SLOT_FREE ${idleWorker.name} (read its REPORT.md, then dispatch the next task)`);
+      console.log(`[fleet] SLOT_AWAITING ${awaitingWorker.worker.name} (a pi-web dialog is waiting on you)`);
       return EXIT.OK;
     }
 
-    const line = states.map((row) => `${row.name}=${row.state}`).join(" ");
+    const idle = states.filter((row) => row.state === "idle" && row.worker.lastSentAt);
+    for (const row of states) {
+      if (row.state !== "idle") idleSince.delete(row.worker.name);
+    }
+    for (const row of idle) {
+      if (!idleSince.has(row.worker.name)) idleSince.set(row.worker.name, now);
+    }
+
+    // 1) A report newer than the dispatch is the unambiguous "this task is over"
+    //    signal. It fires at once: the worker may have finished before watch started.
+    const reported = idle.find((row) => row.fresh);
+    if (reported) {
+      const label = reported.report.status ? ` REPORT: ${reported.report.status}` : " (no STATUS line)";
+      console.log(`[fleet] SLOT_FREE ${reported.worker.name} —${label}; read its REPORT.md, then dispatch the next task`);
+      return EXIT.OK;
+    }
+
+    // 2) Idle with no fresh report: the worker either just cold-started or died.
+    //    Neither is safe to react to instantly, so wait out the settle window.
+    const stalled = idle.find((row) => now - (idleSince.get(row.worker.name) ?? now) >= settle * 1000);
+    if (stalled) {
+      console.log(`[fleet] SLOT_IDLE_NO_REPORT ${stalled.worker.name} (idle ${settle}s, REPORT.md is missing or older than the last dispatch)`);
+      console.log("[fleet] check its git status and session log before assuming it finished");
+      return EXIT.OK;
+    }
+
+    // Workers that were never dispatched are not slots — they are just registered.
+    const line = states
+      .map((row) => `${row.worker.name}=${row.state}${row.worker.lastSentAt ? "" : "(unassigned)"}`)
+      .join(" ");
     if (line !== lastLine) {
       console.log(`[fleet] ${line}`);
       lastLine = line;
     }
-    if (Date.now() >= deadline) {
+    if (now >= deadline) {
       console.log(`[fleet] TIMEOUT after ${max}s — every worker is still running`);
       return EXIT.TIMEOUT;
     }
@@ -356,20 +584,55 @@ async function cmdWatch(config, registry, flags) {
 }
 
 function cmdReport(config, registry, name, flags) {
-  const worker = findWorker(registry, name);
-  const path = flags.path || join(config.workersDir, name, "REPORT.md");
+  const worker = name ? findWorker(registry, name) : null;
+  const path = typeof flags.path === "string" ? resolve(config.root, flags.path)
+    : join(config.workersDir, name, "REPORT.md");
   if (!existsSync(path)) {
-    fail(`no report at ${path}. A worker that did not write one has not finished — STATUS must be its last line.`);
+    fail(`no report at ${path}. A worker that did not write one has not finished — STATUS must be its last line.\n` +
+      "  If the report lives elsewhere, pass --path <file>.");
   }
-  const lines = intFlag(flags.lines, 60);
-  const text = readFileSync(path, "utf8").split(/\r?\n/);
-  console.log(`--- ${path} (${text.length} lines, showing ${Math.min(lines, text.length)}) ---`);
-  console.log(text.slice(0, lines).join("\n"));
-  const status = [...text].reverse().find((line) => /^STATUS:\s*\S+/.test(line.trim()));
-  console.log(`--- ${status ? status.trim() : "NO STATUS LINE — treat as NOT ASSESSED"}`);
+  const lines = readFileSync(path, "utf8").replace(/\r?\n$/, "").split(/\r?\n/);
+  const status = lines.map((line) => line.trim()).findLast((line) => /^STATUS:\s*\S+/.test(line));
+  const statusText = status ? status.replace(/^STATUS:\s*/, "") : "NO STATUS LINE — treat as NOT ASSESSED";
+  const fresh = worker ? isFresh(worker, reportInfo(config, name)) : false;
+
+  if (flags["status-only"]) {
+    console.log(`${worker ? worker.name : "(path)"}\t${worker && !fresh ? "~" : ""}${statusText}\t${lines.length} lines\t${path}`);
+    return;
+  }
+
+  let body;
+  if (typeof flags.grep === "string") {
+    let pattern;
+    try { pattern = new RegExp(flags.grep, "i"); }
+    catch (error) { fail(`--grep is not a valid regular expression: ${error.message}`); }
+    body = lines.map((line, index) => ({ line, index: index + 1 }))
+      .filter(({ line }) => pattern.test(line))
+      .map(({ line, index }) => `${String(index).padStart(4)}: ${line}`);
+    if (body.length === 0) body = [`(no line matches /${flags.grep}/i)`];
+    console.log(`--- ${path} (grep /${flags.grep}/i, ${body.length} hit(s)) ---`);
+    console.log(body.join("\n"));
+  } else {
+    const tail = intFlag(flags.tail, 0);
+    const head = intFlag(flags.lines, 0);
+    if (tail) {
+      body = lines.slice(-tail);
+      console.log(`--- ${path} (${lines.length} lines, last ${body.length}) ---`);
+    } else if (head) {
+      body = lines.slice(0, head);
+      console.log(`--- ${path} (${lines.length} lines, first ${body.length}) ---`);
+    } else {
+      const limit = 25;
+      body = lines.length > limit ? [...lines.slice(0, limit), `… ${lines.length - limit} lines omitted; use --tail N / --grep <re> / --status-only`] : lines;
+      console.log(`--- ${path} (${lines.length} lines, head ${Math.min(limit, lines.length)}) ---`);
+    }
+    console.log(body.join("\n"));
+  }
+  console.log(`--- ${worker && !fresh ? "~stale: report predates the last dispatch — " : ""}STATUS: ${statusText}`);
 }
 
 function cmdList(config, registry) {
+  console.log(`fleet: run=${config.run} (${config.runSource})  ${config.stateDir}`);
   if (registry.workers.length === 0) { console.log("fleet: no workers"); return; }
   for (const worker of registry.workers) {
     console.log(`${worker.name}\t${worker.sessionId}\t${worker.cwd}`);
@@ -380,16 +643,22 @@ function cmdForget(config, registry, name) {
   findWorker(registry, name);
   writeRegistry(config, { ...registry, workers: registry.workers.filter((w) => w.name !== name) });
   console.log(`fleet: ${name} removed from the registry (its pi session is untouched)`);
+  console.log(`fleet: its directory is still at ${join(config.workersDir, name)}; the worktree is untouched too`);
 }
 
 function usage() {
   console.log(`fleet — drive top-level pi-web sessions as workers
 
+  fleet init <run>                               pin this repo's run name (.fleet/RUN)
+  fleet run                                      print the resolved run dir
+
   fleet new <name> --cwd <path>                  create the session (no turn yet)
   fleet new <name> --worktree <branch> [--base <ref>]
                                                  create a git worktree + the session in it
-  fleet dispatch <name> [--worktree ...] [--file TASK.md | --message ...]
-                                                 new + first prompt, one call
+  fleet new <name> ... --force                   same worktree, NEW session (context reset)
+  fleet dispatch <name> --file TASK.md | --message ...
+                                                 new + first prompt; on a registered
+                                                 worker it just sends
   fleet send <name> --file <path> | --message <text>
                                                  prompt; a busy worker queues it
   fleet steer <name> --file <path> | --message <text>
@@ -397,12 +666,16 @@ function usage() {
   fleet follow-up <name> --file <path> | --message <text>
                                                  run after the worker goes idle
   fleet abort <name>                             stop the current turn
-  fleet status [--json]                          every worker: running / awaiting / idle
-  fleet watch [--interval 15] [--max 3600]       exit when a slot frees or a worker asks
-  fleet report <name> [--lines 60]               print REPORT.md + its STATUS line
+  fleet status [--json] [--context]              state + last STATUS + staleness
+  fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]
+                                                 exit when a slot frees or a worker asks
+  fleet report [<name>] [--lines N | --tail N | --grep <re> | --status-only] [--path <file>]
+                                                 no name + --path = read any report file
   fleet list | forget <name>
 
+  --run <name>        state dir .fleet/<run> (default: .fleet/RUN, else PI_SESSION_ID, else default)
   --root <dir>        where .fleet/ lives (default: cwd)
+  --state-dir <dir>   override the run dir (fleet init keeps runs under .fleet/<run>)
   --url <url>         pi-web base URL (default ${DEFAULT_URL})
   --password <pw>     or PI_WEB_PASSWORD
   --dry-run           print the request instead of sending it
@@ -418,28 +691,38 @@ async function main() {
   if (!COMMANDS.has(command)) { usage(); return EXIT.USAGE; }
 
   const config = loadConfig(flags);
-  const registry = readRegistry(config);
 
   switch (command) {
-    case "new": await cmdNew(config, registry, positional[0], flags); break;
-    case "dispatch": {
-      const name = positional[0];
-      const messageFlags = typeof flags.file === "string" || typeof flags.message === "string"
-        ? flags : undefined;
-      if (!messageFlags) fail("dispatch needs --file <TASK.md> or --message <text>");
-      await cmdNew(config, registry, name, flags, { thenPrompt: messageFlags });
+    case "init": {
+      if (!positional[0]) fail("usage: fleet init <run>");
+      cmdInit(config, positional[0]);
       break;
     }
-    case "send": await cmdSend(config, registry, positional[0], flags, "prompt"); break;
-    case "steer": await cmdSend(config, registry, positional[0], flags, "steer"); break;
-    case "follow-up": await cmdSend(config, registry, positional[0], flags, "follow_up"); break;
-    case "abort": await cmdAbort(config, registry, positional[0]); break;
-    case "status": await cmdStatus(config, registry, flags); break;
-    case "watch": return await cmdWatch(config, registry, flags);
-    case "report": cmdReport(config, registry, positional[0], flags); break;
-    case "list": cmdList(config, registry); break;
-    case "forget": cmdForget(config, registry, positional[0]); break;
-    default: usage(); return EXIT.USAGE;
+    case "run": cmdRun(config); break;
+    default: {
+      const registry = readRegistry(config);
+      switch (command) {
+        case "new": await cmdNew(config, registry, positional[0], flags); break;
+        case "dispatch": {
+          const name = positional[0];
+          const messageFlags = typeof flags.file === "string" || typeof flags.message === "string"
+            ? flags : undefined;
+          if (!messageFlags) fail("dispatch needs --file <TASK.md> or --message <text>");
+          await cmdNew(config, registry, name, flags, { thenPrompt: messageFlags });
+          break;
+        }
+        case "send": await cmdSend(config, registry, positional[0], flags, "prompt"); break;
+        case "steer": await cmdSend(config, registry, positional[0], flags, "steer"); break;
+        case "follow-up": await cmdSend(config, registry, positional[0], flags, "follow_up"); break;
+        case "abort": await cmdAbort(config, registry, positional[0]); break;
+        case "status": await cmdStatus(config, registry, flags); break;
+        case "watch": return await cmdWatch(config, registry, flags);
+        case "report": cmdReport(config, registry, positional[0], flags); break;
+        case "list": cmdList(config, registry); break;
+        case "forget": cmdForget(config, registry, positional[0]); break;
+        default: usage(); return EXIT.USAGE;
+      }
+    }
   }
   return EXIT.OK;
 }

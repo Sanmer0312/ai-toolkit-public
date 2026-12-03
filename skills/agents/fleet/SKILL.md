@@ -1,6 +1,6 @@
 ---
 name: fleet
-description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行任务：一个任务一条会话、一个 worktree、一份派工单，调度只负责派活、合并、跑闸。当任务量大到单会话上下文撑不住、需要 2–5 个并行工人、需要断点续跑、或者要判断「这件事该自己做还是该派出去」时使用。触发词：并行、多会话、派活、调度、工人、上下文撑爆、批量任务、fleet、开三个会话、断电续跑。
+description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行任务：一个 run 一个目录、一个任务一条会话、一个 worktree、一份派工单，调度只负责派活、合并、跑闸。当任务量大到单会话上下文撑不住、需要 2–5 个并行工人、需要断点续跑、或者要判断「这件事该自己做还是该派出去」时使用。触发词：并行、多会话、派活、调度、工人、上下文撑爆、批量任务、fleet、开三个会话、断电续跑。
 ---
 
 # fleet —— 调度会话 + 顶级工作会话
@@ -21,73 +21,124 @@ description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行�
 
 | 角色 | 是谁 | 只做什么 | 绝不做什么 |
 |---|---|---|---|
-| 调度 | 你（当前会话） | 写 TASK、派活、读 REPORT、合并、跑合并后全量、维护台账 | 不写实现代码、不替工人改文件 |
+| 调度 | 你（当前会话） | 写 TASK、派活、读 REPORT、合并、反向 sync、跑合并后全量、维护台账 | 不写实现代码、不替工人改文件 |
 | 工人 | `fleet` 起的顶级会话 | 按 TASK 改自己路径内的文件、跑自己的闸、写 REPORT | 不碰共享文件、不 push、不 merge、不改别人的 TASK |
 | 观察 | 一个只读工人（`references/observe.md`） | 整局真跑，交带 `path:line` 的问题清单 | 不修任何 bug、不提交 |
 
 第三个角色是这套东西里唯一原创、也最容易省掉的部分。**省掉它，前两个角色会高速产出"每块都对、拼起来不能用"的结果。**
 
+## 目录：一个调度一个 run
+
+```
+.fleet/
+├── RUN                        # 可选：本仓默认 run（fleet init 写）
+└── w08-debug-scenes/          # 一个调度会话一个 run 目录
+    ├── fleet.json             # 名字 → 会话 id；机器本地，不入库
+    └── ds-sync/               # 一个工人一个目录
+        ├── TASK.md            # 调度写，工人只读（最新一单）
+        ├── TASK.prev-<stamp>.md
+        ├── REPORT.md          # 工人写，末行 STATUS: DONE | BLOCKED
+        ├── QUESTIONS.md       # 工人追加
+        └── ANSWERS.md         # 调度追加
+```
+
+**为什么按 run 分目录**：全局一份登记表时，上一轮留下的工人会一直躺在里面，`watch` 把它当成"空槽位"立刻唤醒——实测踩过：新会话一开始 `watch` 就退出，指向一个 15 小时前登记、本轮从没派过活的工人。分 run 之后，旧登记物理上不在这个目录里，这类误唤醒从根上消失。
+
+`run` 名的解析顺序：`--run` → `$FLEET_RUN` → `.fleet/RUN`（`fleet init` 写）→ `PI_SESSION_ID` 前 8 位 → `default`。**并行开第二个调度会话时用 `--run` 分开**，`init` 写的名字是全仓共用的。
+
+`fleet.json` 丢了不致命：会话文件还在，`fleet list` 没了但侧栏还在。**台账（`REPORT.md` 与仓库里的状态文件）才是真相**，会话只记录"停在哪"。
+
+`.fleet` 入不入库二选一，两种都合法：
+
+- **审计要留**：忽略 `RUN` 与 `*/fleet.json`，`<run>/<worker>/` 下的 TASK/REPORT 入库。
+- **纯本机**：`.fleet/.gitignore` 写 `*`。换机器就丢台账，交接前记得把报告抄进仓库。
+
+`fleet` 只会在**不存在**时创建 `.gitignore`，项目自己覆盖的规则不会被改回去。
+
 ## 五分钟起步
 
-在仓库根目录（状态放在 `./.fleet/`）。下面是 bash 写法；**PowerShell 里把第一行换成** `$S = "$env:USERPROFILE\.agents\skills\fleet\scripts\fleet.mjs"`，其余不变：
+在仓库根目录。下面是 bash 写法；**PowerShell 里把第一行换成** `$S = "$env:USERPROFILE\.agents\skills\fleet\scripts\fleet.mjs"`，其余不变：
 
 ```bash
 S=~/.agents/skills/fleet/scripts/fleet.mjs
 
-# 0. 确认 pi-web 在跑，且看得见它
+# 0. 给这次调度一个 run 名（不写就按会话 id 自动分），再确认 pi-web 能连上
+node $S init w08-debug-scenes
 node $S status
 
-# 1. 建一个工人：新 worktree + 新会话（不跑 turn）
+# 1. 建工人：新 worktree + 新会话（不跑 turn）
 node $S new w01 --worktree q/w01 --base develop
 
-# 2. 写派工单（模板见 references/dispatch.md），然后派活
-node $S dispatch w01 --worktree q/w01 --file .fleet/w/w01/TASK.md
-#    已有会话时直接 send；忙时它排队，看 get_state 的 pending 数
+# 2. 把派工单写到 .fleet/w08-debug-scenes/w01/TASK.md（模板见 references/dispatch.md），再派活
+node $S dispatch w01 --file .fleet/w08-debug-scenes/w01/TASK.md
+#    dispatch 对已登记的工人 = send。重复调用不会空跑，也不会新建会话。
+#    忙时它排队，看 status 里的 pending 数
 
-# 3. 看全景
+# 3. 看全景：state + 最后一版 STATUS + 是否过期
 node $S status
 
-# 4. 等一个槽位空出来（零 token）
-bg_start node $S watch --interval 15 --max 3600
-bg_wait  note="谁空了就读它的 REPORT.md，合并，然后补派下一单"
+# 4. 等一个槽位空出来（零 token）；只盯这次在跑的工人
+bg_start node $S watch --only w01,w02,w03 --settle 45 --max 3600
+bg_wait  note="谁空了就读它的 REPORT.md，合并，反向 sync，然后补派下一单"
 
-# 5. 需要中途纠偏
-node $S steer w01 --file .fleet/w/w01/ANSWERS.md
+# 5. 工人还在跑、要纠偏
+node $S steer w01 --file .fleet/w08-debug-scenes/w01/ANSWERS.md
 
-# 6. 读回执（没有 STATUS 行会被标成 NOT ASSESSED）
-node $S report w01
+# 6. 读回执
+node $S report w01                        # 头 25 行 + STATUS
+node $S report w01 --grep 'PASS|FAIL'     # 只找 AC 表
+node $S report w01 --status-only          # 一行：状态 + 行数 + 路径
 ```
 
 命令全表与每条的真实语义：`references/transport.md`。
 
-## 文件协议
+## 路径：一律写绝对路径
+
+工人跑在自己的 worktree 里，而 `.fleet/` 在调度仓库里。worktree 里那份 `.fleet/` 是**建树那一刻的快照**（实测一个 worktree 里有 36 个上一轮的文件、23 个旧工人目录）。
+
+所以派工单里必须写绝对路径：
 
 ```
-.fleet/
-├── .gitignore          # 只忽略 fleet.json
-├── fleet.json          # 名字 → 会话 id；机器本地，不入库
-└── w/<name>/
-    ├── TASK.md         # 调度写，工人只读
-    ├── REPORT.md       # 工人写，末行 STATUS: DONE | BLOCKED
-    ├── QUESTIONS.md    # 工人追加（用它代替"停下来问"）
-    └── ANSWERS.md      # 调度追加
+读  D:\work\demo\.fleet\w08-debug-scenes\ds-sync\TASK.md
+写  D:\work\demo\.fleet\w08-debug-scenes\ds-sync\REPORT.md
 ```
 
-`fleet.json` 丢了不致命：会话文件还在，`fleet list` 没了但侧栏还在。**台账（`REPORT.md` 与仓库里的状态文件）才是真相**，会话只记录"停在哪"。
+写成 `.fleet/w08/...` 相对路径，工人会读到旧快照或直接找不到。`report` 找不到文件时可以 `--path <任意报告>`，不必先有登记。
 
 ## 怎么让队列一直是满的
 
-`watch` 的语义是：**只要有一个工人空闲或在等答复，立刻退出**。所以满队列是一个循环，不是一次调用：
+`watch` 的语义：**只要有一个工人交回执、或者停在等你答复，立刻退出**。满队列是一个循环，不是一次调用：
 
 ```
-派 3 单 → watch → 唤醒（某工人空了）→ 读 REPORT → 合并 → 补 1 单 → watch → …
+派 3 单 → watch → 唤醒（某工人停了）→ 读 REPORT → 合并 → 反向 sync → 补 1 单 → watch → …
 ```
 
-三条操作细节：
+三个槽位信号，处理方式不同：
 
+| 信号 | 含义 | 动作 |
+|---|---|---|
+| `SLOT_FREE <name> — REPORT: DONE` | REPORT.md 比最后一次派活新 | 正常收活：读 AC 表 → 验 → 合并 |
+| `SLOT_FREE <name> — REPORT: BLOCKED` | 同上，但工人卡住了 | 读 QUESTIONS.md / 缺口段，写 ANSWERS.md 再 `send` |
+| `SLOT_IDLE_NO_REPORT <name>` | 空闲超过 `--settle`，但 REPORT 没更新 | **先查副作用**：`git status`、会话日志；不要当成做完了 |
+| `SLOT_AWAITING <name>` | pi-web 有弹窗在等人（权限/选择） | 去那个会话点一下，它不是"工人提问" |
+
+- **`--only a,b` 只盯这次在跑的工人。** 不加的话，任何登记过的空闲工人都算槽位。
+- **`--settle 45`** 是"空闲多久才算真停了"的窗口，防冷启动瞬间误判。
+- 从没派过活的工人**永远不是槽位**（判据是登记表里的 `lastSentAt`）。
 - `bg_start` + `bg_wait` **必须在同一回合**。先 `bg_start` 再结束回合，唤醒不会来——这是本机踩过三次的坑（w14 / w00 / w41）：进程还在，但没人接住它。
 - `watch` 退出码：`0` 有槽位、`2` 超时全在跑、`3` 连不上 pi-web。三种都要看，别把 2 当成 0。
 - 合并后跑一次全量，再补派。**不要让工人的绿灯代替合并后的绿灯**——同一棵树上的两个人各自绿，合起来红过很多次。
+
+### 合并之后：把 main 反向合回还没收工的 worktree
+
+工人 B 还挂着活的时候，你合了工人 A。B 的分支现在落后于 main；下一单它会在旧 base 上改共享文件，冲突只是时间问题。每次合并后、补派前：
+
+```bash
+git -C ../<repo>-worktrees/w02 status --porcelain   # 先确认它没有未提交的改动
+git -C ../<repo>-worktrees/w02 merge main --no-edit
+```
+
+派工单里也写一句「先 `git merge main`，再动文件」。
 
 ## 工人在等答复时不要杀它
 
@@ -101,14 +152,28 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 
 工人带着完整上下文继续。这是这套东西相对旧方案最大的单点收益。
 
+**判据是文件，不是状态。** 工人停回合后 `status` 显示 `idle`，pi-web 的 `awaiting` 指的是"有 UI 弹窗在等人"，不要等它。
+
+## 工人复用与上下文预算
+
+一个 worktree 可以连着做好几单（实测：4 个工人跑了 8 个 slice + 一轮观察者修复）。复用省掉建树、装依赖、重新读架构的时间，代价是上下文累积（实测一个工人做到第 4 单时会话 29 MB、压缩 1 次）。
+
+判据：
+
+- 同一工人做**第 3 单之后**，或 `status --context` 显示 **ctx > 60%**，换一个新会话；
+- 换法：`fleet new w02b --cwd <原来的 worktree 路径> --force`——同 worktree、同分支、新上下文，旧会话留在侧栏；
+- 下一单不相关（不同模块、不同技术栈）时不要复用，直接新建工人。
+
 ## 恢复
 
 | 症状 | 判据 | 动作 |
 |---|---|---|
 | 工人空闲 | `status` 显示 `idle` | 正常。`send` 下一条，它会冷启动并从会话文件恢复 |
+| 报告是上一单的 | `status` 里 STATUS 前面带 `~` | 正常：它比最后一次派活旧。等新报告，别拿旧 STATUS 验收 |
 | 机器重启 / pi-web 重启 | 侧栏里会话还在，`status` 显示 idle | 直接 `send`；不需要任何 resume 技巧，`POST /api/agent/[id]` 会从会话文件重开会话 |
 | 工人卡住 | `pending` 不降、`isPromptRunning` 一直 true 且日志无新行 | `fleet abort <name>`，再 `send` 一句"停下手上的事，说明你卡在哪" |
 | 工人问了一半就消失 | `REPORT.md` 有 `STATUS: BLOCKED` 但 `QUESTIONS.md` 为空 | 按"未完成"处理，不要按"他默认我会同意"处理 |
+| 换了 run 名后看不到工人 | `status` 第一行的 `run=` 不是你预期的 | 用 `--run <name>` 或 `fleet run` 查它从哪来的 |
 
 **未确认副作用的写操作不许重放**：工人被打断时如果正在改文件或跑命令，先查副作用（`git status`、目标文件、构建产物），再决定重做还是跳过。
 
@@ -118,6 +183,7 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 2. **路由是内部契约**：`/api/agent/new`、`/api/agent/[id]`、`/api/agent/running` 来自 pi-web 的 `AGENTS.md` 路由表，不是公开 API。升级 pi-web 前先 `--dry-run` 一条，形状变了立刻能看见。
 3. **`prompt` 的应答里没有队列信息**：实测返回 `{"success":true,"data":null}`。排队状态只能从 `get_state` 的 `isPromptRunning` / `pendingMessageCount` / `queuedMessages` 读。**不要从 POST 应答推断"它开始跑了"。**
 4. **Windows 路径**：`--worktree` 默认把工作树放在仓库同级的 `<repo>-worktrees/<name>`；`--worktree-path` 可以改。别把工作树放进仓库内。
+5. **旧布局不自动迁移**：早期版本把工人放在 `.fleet/w/<name>/`。新脚本不读它；旧报告用 `fleet report --path <文件>` 看，或把目录整体移进某个 run 下。
 
 ## 不做的事
 
