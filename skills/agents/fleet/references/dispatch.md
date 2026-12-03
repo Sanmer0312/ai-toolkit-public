@@ -48,7 +48,10 @@
 允许改的路径：<显式列表，或 glob>
 共享文件（只由调度改）：project.godot、<scenes>、<autoload 注册处>、docs/**、design/**
 不许：push / merge / rebase 别人的分支 / git rm 已提交文件 / 新建 ADR
+构建产物：写到 <临时目录>/build，不写 worktree 的 build/
 ```
+
+构建产物那一条不是洁癖：`build/` 被 gitignore 不代表它不存在。地图类产物一棵树能干到 120–240 MB，合并时不会被带走，只有 `fleet gc` 删树才回收。
 
 工人碰共享文件 = 合并冲突；两个工人碰同一个文件 = 人工介入。**发现要改共享文件时，写进 REPORT 的「待登记」段，由调度合并后统一改。**
 
