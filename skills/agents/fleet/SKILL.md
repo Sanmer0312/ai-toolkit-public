@@ -166,7 +166,7 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 
 ## 磁盘：一棵树多大，什么时候回收
 
-**每棵 worktree 是完整 checkout，不是指针。** 实测（my-game，2026-12-03）：git 跟踪 384 MB，其中 348 MB 是 `production/qa/evidence` 的测试证据；再加各树自己生成的 `build/maps` 120–240 MB、导出 exe 105 MB，一棵没清的树能到 650 MB。42 棵 = 12 GB。
+**每棵 worktree 是完整 checkout，不是指针。** 实测（一个 Godot 游戏仓，2026-12-03）：git 跟踪 384 MB，其中 348 MB 是 `production/qa/evidence` 的测试证据；再加各树自己生成的 `build/maps` 120–240 MB、导出 exe 105 MB，一棵没清的树能到 650 MB。42 棵 = 12 GB。
 
 三条命令：
 
@@ -189,7 +189,7 @@ node $S status --disk           # 当前工人的树各占多少
 **减少单棵体积比事后清理更划算：**
 
 - **换会话不等于换树。** 上下文到 60% 要新会话时用 `fleet new w02b --cwd <原树> --force`，不要用 `--worktree` 新建一棵。
-- **证据不要入库。** 单是 my-game 的 evidence 就占 checkout 的 90%（348/384 MB）。产物写 `%TEMP%` 或 gitignored 目录，仓库里只留摘要。
+- **证据不要入库。** 单是一个 Godot 仓库的 evidence 就占 checkout 的 90%（348/384 MB）。产物写 `%TEMP%` 或 gitignored 目录，仓库里只留摘要。
 - **导出物各树各一份。** `build/` 被 gitignore 不代表它不存在：一棵树的 `build/maps` 能到 240 MB，合并时不会被带走，只有删树才回收。开单前把它指到临时目录。
 
 ## 恢复
