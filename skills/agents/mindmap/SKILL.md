@@ -27,7 +27,9 @@ $MM = "$env:USERPROFILE\.agents\skills\mindmap\scripts\mm.mjs"
 
 ```powershell
 node $MM tree     图.mm                      # 整棵树 + 节点 ID
+node $MM path     图.mm                      # 全路径（祖先链 / …）+ ID
 node $MM leaves   图.mm                      # 叶子节点（可补写的位置）
+node $MM leaves   图.mm --under ID_x         # 只看某个节点以下的子树
 node $MM slots    图.mm                      # 只列带「待补/TODO」的节点
 node $MM check    图.mm                      # 合法性：正则扫描 vs 独立 XML 解析
 node $MM set      图.mm --id ID_x --text "新文字"
@@ -38,6 +40,15 @@ node $MM snapshots 图.mm                     # 列快照（保留最近 20 份�
 ```
 
 `set` / `add` 会先快照再写，写完跑 `check`；校验失败自动回滚并返回退出码 1。
+
+`tree` / `leaves` / `slots` / `path` 都支持 `--under ID_x`：只看该节点及其子树，深度从它算起。
+派活时先用 `--under <模块ID>` 取一支，别把几百个叶子一口气倒出来。
+
+## 节点 ID
+
+- `new` 生成的是 `ID_<文件名短哈希>_<序号>`，同一文件名每次重跑都一样，多张图不会撞
+- Freeplane 自己新增的是 `ID_<数字>`
+- 两种都只用不改；要改节点就 `set` / `add`，别手改 ID
 
 ## 五条纪律
 

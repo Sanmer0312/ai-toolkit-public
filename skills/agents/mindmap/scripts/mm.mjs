@@ -155,10 +155,38 @@ function check(silent = false) {
   return { ok, nodes, msgs, xml };
 }
 
+// ---------- 父子关系：用于 path 与 --under ----------
+function buildIndex(nodes) {
+  const parent = new Map();
+  const byId = new Map();
+  const stack = [];
+  for (const n of nodes) {
+    while (stack.length && stack[stack.length - 1].depth >= n.depth) stack.pop();
+    parent.set(n, stack.length ? stack[stack.length - 1] : null);
+    stack.push(n);
+    if (n.id) byId.set(n.id, n);
+  }
+  return { parent, byId };
+}
+function pathOf(n, parent) {
+  const out = [];
+  for (let c = n; c; c = parent.get(c)) out.unshift(c.text);
+  return out.join(" / ");
+}
+function within(n, root, parent) {
+  for (let c = n; c; c = parent.get(c)) if (c === root) return true;
+  return false;
+}
+
 // ---------- 命令 ----------
 if (cmd === "new") {
   const src = arg("--from") ?? "outline.md";
   const lines = readFileSync(src, "utf8").split(/\r?\n/);
+  // 短哈希前缀：中文文件名被 \W 剥光会让多张图都生成 ID__1，这里改用稳定短哈希
+  const slug = [...basename(file, ".mm")]
+    .reduce((h, ch) => (h * 31 + (ch.codePointAt(0) ?? 0)) >>> 0, 7)
+    .toString(36)
+    .slice(0, 6);
   let h = 0,
     id = 0;
   const st = [];
@@ -187,7 +215,7 @@ if (cmd === "new") {
       st.pop();
     }
     body.push(
-      "  ".repeat(st.length) + `<node TEXT="${esc(text)}" ID="ID_${basename(file, ".mm").replace(/\W/g, "")}_${++id}">`,
+      "  ".repeat(st.length) + `<node TEXT="${esc(text)}" ID="ID_${slug}_${++id}">`,
     );
     st.push({ level });
   }
@@ -198,26 +226,40 @@ if (cmd === "new") {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<map version="freeplane 1.13.5">\n${body.join("\n")}\n</map>\n`;
   writeFileSync(file, xml);
   console.log(`写出 ${file}：${(xml.match(/<node\b/g) || []).length} 个节点`);
-} else if (cmd === "tree") {
+} else if (cmd === "tree" || cmd === "leaves" || cmd === "slots" || cmd === "path") {
   const { nodes } = scan(load());
-  for (const n of nodes) {
-    const badge = /^(待补|TODO)/.test(n.text) ? " ⬜" : "";
-    console.log(`${"  ".repeat(n.depth)}- ${n.text}${badge}  [${n.id}]`);
+  const { parent, byId } = buildIndex(nodes);
+  const underId = arg("--under");
+  let root = null;
+  if (underId) {
+    root = byId.get(underId);
+    if (!root) {
+      console.error(`找不到 --under 的 ID=${underId}（先 mm tree 看一眼）`);
+      process.exit(2);
+    }
   }
-} else if (cmd === "leaves") {
-  const { nodes } = scan(load());
-  const hasChild = new Set();
-  const stack = [];
-  for (const n of nodes) {
-    while (stack.length && stack[stack.length - 1].depth >= n.depth) stack.pop();
-    if (stack.length) hasChild.add(stack[stack.length - 1].id);
-    stack.push(n);
+  const scoped = root ? nodes.filter((n) => within(n, root, parent)) : nodes;
+  const isParent = new Set(scoped.map((n) => parent.get(n)).filter(Boolean));
+  const offset = root ? root.depth : 0;
+
+  if (cmd === "tree") {
+    for (const n of scoped) {
+      const badge = /^(待补|TODO)/.test(n.text) ? " ⬜" : "";
+      console.log(`${"  ".repeat(n.depth - offset)}- ${n.text}${badge}  [${n.id}]`);
+    }
+  } else if (cmd === "leaves") {
+    const leaves = scoped.filter((n) => !isParent.has(n));
+    console.log(
+      leaves.length
+        ? leaves.map((n) => `${n.depth - offset}\t${n.id}\t${n.text}`).join("\n")
+        : "没有叶子节点",
+    );
+  } else if (cmd === "slots") {
+    const s = scoped.filter((n) => /^(待补|TODO)/.test(n.text));
+    console.log(s.length ? s.map((n) => `${n.id}\t${n.text}`).join("\n") : "没有待填节点");
+  } else {
+    console.log(scoped.map((n) => `${pathOf(n, parent)}\t${n.id}`).join("\n"));
   }
-  const leaves = nodes.filter((n) => !hasChild.has(n.id));
-  console.log(leaves.length ? leaves.map((n) => `${n.depth}\t${n.id}\t${n.text}`).join("\n") : "没有叶子节点");
-} else if (cmd === "slots") {
-  const s = scan(load()).nodes.filter((n) => /^(待补|TODO)/.test(n.text));
-  console.log(s.length ? s.map((n) => `${n.id}\t${n.text}`).join("\n") : "没有待填节点");
 } else if (cmd === "check") {
   process.exit(check().ok ? 0 : 1);
 } else if (cmd === "snapshot") {
@@ -292,6 +334,6 @@ if (cmd === "new") {
   }
   console.log(`${cmd === "set" ? "改文字" : "加子节点"} → ${id} : ${text}  (快照 ${snap})`);
 } else {
-  console.log("用法: node mm.mjs {new|tree|leaves|slots|check|snapshot|snapshots|set|add} file.mm [...]");
+  console.log("用法: node mm.mjs {new|tree|leaves|slots|path|check|snapshot|snapshots|set|add} file.mm [--under ID_x] [...]");
   process.exit(2);
 }
