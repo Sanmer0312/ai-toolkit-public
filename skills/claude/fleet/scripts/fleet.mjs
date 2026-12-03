@@ -23,7 +23,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
 const EXIT = { OK: 0, FAIL: 1, TIMEOUT: 2, NOSERVER: 3, USAGE: 64 };
@@ -34,7 +34,7 @@ const RESERVED = new Set(["fleet.json", "RUN", ".gitignore"]);
 
 const COMMANDS = new Set([
   "init", "run", "new", "send", "steer", "follow-up", "abort", "dispatch",
-  "status", "watch", "report", "list", "forget", "help",
+  "status", "watch", "report", "list", "forget", "gc", "help",
 ]);
 
 function parseArgv(argv) {
@@ -285,6 +285,44 @@ function git(args, cwd) {
   return (result.stdout || "").trim();
 }
 
+/** Same as git(), but a non-zero exit is an answer instead of a crash
+ *  (`merge-base --is-ancestor` uses 1 for "no", `rev-parse` uses 128 for "not a worktree"). */
+function gitSafe(args, cwd) {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  return { ok: result.status === 0, out: result.stdout || "", err: result.stderr || "" };
+}
+
+const GB = 1024 ** 3;
+
+/** Free bytes on the volume holding `p`. statfsSync needs an existing path, so
+ *  walk up to the nearest ancestor. null when the platform cannot answer. */
+function freeBytes(p) {
+  let cur = p;
+  while (!existsSync(cur) && dirname(cur) !== cur) cur = dirname(cur);
+  try {
+    const s = statfsSync(cur);
+    return Number(s.bavail) * Number(s.bsize);
+  } catch {
+    return null;
+  }
+}
+
+/** Directory size, or null where `du` is unavailable. Only gc/status --disk call it:
+ *  it walks the whole tree, which is why `status` does not pay for it by default. */
+function dirBytes(p) {
+  const result = spawnSync("du", ["-sk", p], { encoding: "utf8" });
+  if (result.status !== 0) return null;
+  const kb = Number((result.stdout || "").trim().split(/\s+/)[0]);
+  return Number.isFinite(kb) ? kb * 1024 : null;
+}
+
+function humanBytes(n) {
+  if (!Number.isFinite(n)) return "?";
+  if (n >= GB) return `${(n / GB).toFixed(1)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(0)} MB`;
+  return `${(n / 1024).toFixed(0)} KB`;
+}
+
 /** Create a worktree for a worker, or reuse one that already sits there. */
 function ensureWorktree(config, name, flags) {
   const repoName = basename(config.root);
@@ -292,6 +330,16 @@ function ensureWorktree(config, name, flags) {
     flags["worktree-path"] ||
     join(dirname(config.root), `${repoName}-worktrees`, name),
   );
+  const draft = flags["worktree-path"] ||
+    flags["worktree"] && join(dirname(config.root), `${repoName}-worktrees`, name);
+  if (draft) {
+    const minFreeGb = Number(flags["min-free-gb"] ?? 5);
+    const free = freeBytes(dirname(resolve(draft)));
+    if (free !== null && Number.isFinite(minFreeGb) && free < minFreeGb * GB) {
+      fail(`only ${humanBytes(free)} free for a new worktree; need ${minFreeGb} GB. ` +
+        "Run `fleet gc` first (it lists removable trees; --apply removes them), or pass --min-free-gb 0.");
+    }
+  }
   const branch = flags.worktree;
   if (existsSync(join(path, ".git"))) {
     console.log(`fleet: reusing worktree ${path}`);
@@ -480,6 +528,7 @@ async function cmdStatus(config, registry, flags) {
     if (flags.context) {
       row.contextPercent = (await stateOf(config, worker.sessionId))?.contextPercent ?? null;
     }
+    if (flags.disk) row.diskBytes = dirBytes(worker.cwd);
     rows.push(row);
   }
 
@@ -497,11 +546,16 @@ async function cmdStatus(config, registry, flags) {
     const staleMark = row.report && !row.reportFresh ? "~" : "";
     const report = row.report ? `${staleMark}${row.report}` : "-";
     const context = Number.isFinite(row.contextPercent) ? ` ctx=${row.contextPercent}%` : "";
+    const disk = flags.disk ? ` disk=${humanBytes(row.diskBytes)}` : "";
     console.log(
-      `${row.name.padEnd(width)}  ${row.state.padEnd(8)}  ${report.padEnd(10)}  ${(row.branch || "-").padEnd(18)}  ${row.cwd}${context}`,
+      `${row.name.padEnd(width)}  ${row.state.padEnd(8)}  ${report.padEnd(10)}  ${(row.branch || "-").padEnd(18)}  ${row.cwd}${context}${disk}`,
     );
   }
   const busy = rows.filter((r) => r.state === "running").length;
+  if (flags.disk) {
+    const total = rows.reduce((sum, r) => sum + (Number.isFinite(r.diskBytes) ? r.diskBytes : 0), 0);
+    console.log(`fleet: worktree disk ${humanBytes(total)} across ${rows.length} worker(s)`);
+  }
   console.log(`fleet: ${busy}/${rows.length} running   (~STATUS = report predates the last dispatch)`);
 }
 
@@ -644,6 +698,110 @@ function cmdForget(config, registry, name) {
   writeRegistry(config, { ...registry, workers: registry.workers.filter((w) => w.name !== name) });
   console.log(`fleet: ${name} removed from the registry (its pi session is untouched)`);
   console.log(`fleet: its directory is still at ${join(config.workersDir, name)}; the worktree is untouched too`);
+  console.log("fleet: to reclaim disk, run `fleet gc` (dry run) then `fleet gc --apply`.");
+}
+
+/** Every registry under .fleet/, unless the caller pinned one run with --run/--state-dir.
+ *  Dead trees outlive the run that made them, so gc looks at all of them by default. */
+function registriesForGc(config, flags) {
+  if (typeof flags.run === "string" || typeof flags["state-dir"] === "string") {
+    return [{ run: config.run, stateDir: config.stateDir, registry: readRegistry(config) }];
+  }
+  const base = join(config.root, ".fleet");
+  if (!existsSync(base)) return [];
+  const runs = [];
+  for (const entry of readdirSync(base, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const stateDir = join(base, entry.name);
+    const registryPath = join(stateDir, "fleet.json");
+    if (!existsSync(registryPath)) continue;
+    runs.push({ run: entry.name, stateDir, registry: readRegistry({ registryPath }) });
+  }
+  return runs;
+}
+
+/** List worktrees whose branch is already in the base ref and whose checkout is clean.
+ *  Three answers must all agree before a tree is deletable: git says merged, git says
+ *  clean, and pi-web does not list the session as running/awaiting. The third one is
+ *  what keeps a worker that just finished merging from losing the tree under it. */
+async function cmdGc(config, flags) {
+  const base = typeof flags.base === "string" ? flags.base : "main";
+  const keep = new Set(listFlag(flags.keep) || []);
+  const apply = Boolean(flags.apply);
+
+  let running = new Set();
+  let awaiting = new Set();
+  if (!flags.offline) {
+    const sets = await runningSet(config).catch(() => null);
+    if (!sets) {
+      fail("pi-web unreachable, so gc cannot tell a live worker from a stopped one. " +
+        "Start it, or pass --offline if you are sure nothing is running.");
+    }
+    ({ running, awaiting } = sets);
+  }
+
+  const runs = registriesForGc(config, flags);
+  if (runs.length === 0) { console.log("fleet: no run registries under .fleet/"); return; }
+
+  const rows = [];
+  const seen = new Set();
+  for (const { run, registry } of runs) {
+    const kept = [];
+    for (const worker of registry.workers) {
+      const key = resolve(worker.cwd).toLowerCase();
+      const row = { run, name: worker.name, path: worker.cwd, branch: worker.branch || "", verdict: "", bytes: 0, detail: "" };
+      if (seen.has(key)) { kept.push(worker); continue; }
+      seen.add(key);
+      if (!existsSync(worker.cwd)) row.verdict = "missing";
+      else if (resolve(worker.cwd).toLowerCase() === resolve(config.root).toLowerCase()) row.verdict = "root";
+      else if (keep.has(worker.name) || keep.has(key)) row.verdict = "kept";
+      else if (running.has(worker.sessionId) || awaiting.has(worker.sessionId)) row.verdict = "live";
+      else {
+        const branch = row.branch || gitSafe(["rev-parse", "--abbrev-ref", "HEAD"], worker.cwd).out.trim();
+        row.branch = branch;
+        if (!branch || branch === "HEAD") row.verdict = "detached";
+        else if (!gitSafe(["merge-base", "--is-ancestor", branch, base], config.root).ok) row.verdict = "unmerged";
+        else if (gitSafe(["status", "--porcelain"], worker.cwd).out.trim()) row.verdict = "dirty";
+        else {
+          row.bytes = dirBytes(worker.cwd) ?? 0;
+          if (!apply) row.verdict = "removable";
+          else {
+            const removed = spawnSync("git", ["worktree", "remove", worker.cwd], { cwd: config.root, encoding: "utf8" });
+            if (removed.status === 0) row.verdict = "removed";
+            else {
+              row.verdict = "remove-failed";
+              row.detail = (removed.stderr || "").trim().split(/\r?\n/)[0];
+            }
+          }
+        }
+      }
+      if (row.verdict !== "removed" && row.verdict !== "missing") kept.push(worker);
+      rows.push(row);
+    }
+    registry.workers = kept;
+  }
+
+  const width = Math.max(6, ...rows.map((r) => `${r.run}/${r.name}`.length));
+  console.log(`fleet gc: base=${base}  mode=${apply ? "apply" : "dry-run (add --apply to remove)"}`);
+  for (const row of rows) {
+    console.log(`${`${row.run}/${row.name}`.padEnd(width)}  ${row.verdict.padEnd(13)}  ${humanBytes(row.bytes).padStart(8)}  ${(row.branch || "-").padEnd(18)}  ${row.path}${row.detail ? `  (${row.detail})` : ""}`);
+  }
+
+  if (apply) {
+    for (const { run, stateDir, registry } of runs) {
+      const registryPath = join(stateDir, "fleet.json");
+      if (!existsSync(registryPath)) continue;
+      writeRegistry({ ...config, stateDir, registryPath }, registry);
+    }
+    gitSafe(["worktree", "prune"], config.root);
+  }
+
+  const count = (v) => rows.filter((r) => r.verdict === v).length;
+  const reclaim = rows.filter((r) => ["removable", "removed"].includes(r.verdict)).reduce((s, r) => s + r.bytes, 0);
+  console.log(`fleet gc: ${count("removable") + count("removed")} ${apply ? "removed" : "removable"} (${humanBytes(reclaim)}), ` +
+    `${count("live")} live, ${count("dirty")} dirty, ${count("unmerged")} unmerged, ` +
+    `${count("detached")} detached, ${count("missing")} missing, ${count("root")} root, ${count("kept")} kept, ${count("remove-failed")} failed`);
+  if (!apply && count("removable")) console.log("fleet gc: dry run only — re-run with --apply to delete the removable trees.");
 }
 
 function usage() {
@@ -672,12 +830,16 @@ function usage() {
   fleet report [<name>] [--lines N | --tail N | --grep <re> | --status-only] [--path <file>]
                                                  no name + --path = read any report file
   fleet list | forget <name>
+  fleet gc [--base main] [--keep a,b] [--apply] [--offline]
+                                                 list merged+clean trees across every run;
+                                                 --apply removes them (dry run otherwise)
 
   --run <name>        state dir .fleet/<run> (default: .fleet/RUN, else PI_SESSION_ID, else default)
   --root <dir>        where .fleet/ lives (default: cwd)
   --state-dir <dir>   override the run dir (fleet init keeps runs under .fleet/<run>)
   --url <url>         pi-web base URL (default ${DEFAULT_URL})
   --password <pw>     or PI_WEB_PASSWORD
+  --min-free-gb <n>   refuse to create a worktree below this free space (default 5)
   --dry-run           print the request instead of sending it
 
   exit: 0 ok · 1 failed · 2 watch timeout · 3 pi-web unreachable · 64 usage`);
@@ -720,6 +882,7 @@ async function main() {
         case "report": cmdReport(config, registry, positional[0], flags); break;
         case "list": cmdList(config, registry); break;
         case "forget": cmdForget(config, registry, positional[0]); break;
+        case "gc": await cmdGc(config, flags); break;
         default: usage(); return EXIT.USAGE;
       }
     }

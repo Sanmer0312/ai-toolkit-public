@@ -49,6 +49,8 @@ sessionFile          会话文件绝对路径
 | `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + STATUS；见下 |
 | `fleet report --path <file>` | 读任意文件 | 不需要登记，用来读旧台账或写在别处的报告 |
 | `fleet list` / `fleet forget <name>` | 登记表 | `forget` 只删登记，不删会话、不删目录、不删 worktree |
+| `fleet gc [--base main] [--keep a,b] [--apply] [--offline]` | `git worktree list` + `git merge-base` + `git status` + 各 run 的 `fleet.json`；`--offline` 跳过 running 查询 | 默认只读。`--apply` 删除 merged + clean + 非 running 的树并从登记表摘除；指向主仓的观察者标 `root`，不动 |
+| `fleet status --disk` | 同上 + `du -sk` | 每个工人的树各占多少，末尾给合计 |
 
 `report` 的输出选项：
 
@@ -96,7 +98,7 @@ sessionFile          会话文件绝对路径
 
 1. **空闲回收。** 会话空闲超过 `PI_WEB_IDLE_TIMEOUT_MS`（默认 10 分钟）会被释放；下一次 `send` 冷启动。派活不受影响，但"后台任务 + `bg_wait`"的唤醒依赖进程活着——**未实测**，见 SKILL.md 的落地必测项。
 2. **并发。** 这里没有"每父会话子代理上限"，限制变成了机器：3 个引擎实例、磁盘、内存。工人数按"同时能跑几个重命令"定，不按模型能力定。
-3. **工作树卫生。** 一个工人一个 worktree；`git worktree list` 定期看，`fleet forget` 之后记得 `git worktree remove`（`forget` 不动文件系统）。
+3. **工作树卫生。** 一个工人一个 worktree；`fleet gc`（只读）看哪些可删，`fleet gc --apply` 删 merged + clean 的树。`forget` 不动文件系统，删树仍然靠 `gc`。
 
 ## 没有 pi-web 时的回退
 

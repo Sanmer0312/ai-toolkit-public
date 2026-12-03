@@ -1,6 +1,6 @@
 ---
 name: fleet
-description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行任务：一个 run 一个目录、一个任务一条会话、一个 worktree、一份派工单，调度只负责派活、合并、跑闸。当任务量大到单会话上下文撑不住、需要 2–5 个并行工人、需要断点续跑、或者要判断「这件事该自己做还是该派出去」时使用。触发词：并行、多会话、派活、调度、工人、上下文撑爆、批量任务、fleet、开三个会话、断电续跑。
+description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行任务：一个 run 一个目录、一个工人一棵 worktree（多单复用）、一份派工单，调度只负责派活、合并、跑闸。当任务量大到单会话上下文撑不住、需要 2–5 个并行工人、需要断点续跑、或者要判断「这件事该自己做还是该派出去」时使用。触发词：并行、多会话、派活、调度、工人、上下文撑爆、批量任务、fleet、开三个会话、断电续跑。
 ---
 
 # fleet —— 调度会话 + 顶级工作会话
@@ -164,6 +164,34 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 - 换法：`fleet new w02b --cwd <原来的 worktree 路径> --force`——同 worktree、同分支、新上下文，旧会话留在侧栏；
 - 下一单不相关（不同模块、不同技术栈）时不要复用，直接新建工人。
 
+## 磁盘：一棵树多大，什么时候回收
+
+**每棵 worktree 是完整 checkout，不是指针。** 实测（my-game，2026-12-03）：git 跟踪 384 MB，其中 348 MB 是 `production/qa/evidence` 的测试证据；再加各树自己生成的 `build/maps` 120–240 MB、导出 exe 105 MB，一棵没清的树能到 650 MB。42 棵 = 12 GB。
+
+三条命令：
+
+```bash
+node $S gc                      # 只读：可删 / live / dirty / unmerged，带大小
+node $S gc --apply              # 删掉 merged + clean + 非 running 的树，并清登记
+node $S status --disk           # 当前工人的树各占多少
+```
+
+可删要三条同时成立，缺一不可：
+
+1. 分支已并入 `--base`（默认 `main`）；
+2. `git status --porcelain` 为空（untracked 也算脏）；
+3. 该 session 不在 pi-web 的 running/awaiting 里。
+
+第 3 条不能省：刚 merge 完、还在收尾的工人，git 看着是 merged+clean，删了就把它的树抽走了。`--keep a,b` 额外保住某些名字；`--offline` 只在你确信没有工人在跑时用。指向主仓的只读观察者（`--cwd` 是仓库根）标 `root`，永不删除。
+
+`fleet new` 建树前先看目标盘剩余空间，低于 `--min-free-gb`（默认 5）直接拒绝并提示 `gc`，不会先建树再失败。
+
+**减少单棵体积比事后清理更划算：**
+
+- **换会话不等于换树。** 上下文到 60% 要新会话时用 `fleet new w02b --cwd <原树> --force`，不要用 `--worktree` 新建一棵。
+- **证据不要入库。** 单是 my-game 的 evidence 就占 checkout 的 90%（348/384 MB）。产物写 `%TEMP%` 或 gitignored 目录，仓库里只留摘要。
+- **导出物各树各一份。** `build/` 被 gitignore 不代表它不存在：一棵树的 `build/maps` 能到 240 MB，合并时不会被带走，只有删树才回收。开单前把它指到临时目录。
+
 ## 恢复
 
 | 症状 | 判据 | 动作 |
@@ -184,6 +212,7 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 3. **`prompt` 的应答里没有队列信息**：实测返回 `{"success":true,"data":null}`。排队状态只能从 `get_state` 的 `isPromptRunning` / `pendingMessageCount` / `queuedMessages` 读。**不要从 POST 应答推断"它开始跑了"。**
 4. **Windows 路径**：`--worktree` 默认把工作树放在仓库同级的 `<repo>-worktrees/<name>`；`--worktree-path` 可以改。别把工作树放进仓库内。
 5. **旧布局不自动迁移**：早期版本把工人放在 `.fleet/w/<name>/`。新脚本不读它；旧报告用 `fleet report --path <文件>` 看，或把目录整体移进某个 run 下。
+6. **磁盘**：一棵 worktree 是完整 checkout 加上它自己的 `build/` 产物，和仓库大小同量级；不做 `fleet gc` 时死树只增不减。判据与减重手段见「磁盘」一节。
 
 ## 不做的事
 
