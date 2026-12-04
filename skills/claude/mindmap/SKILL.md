@@ -39,6 +39,8 @@ node $MM links    图.mm                      # 节点链接 + 断链校验
 node $MM lint     图.mm --need "职责,输入输出,落点文件,验收标准" --at 2 [--under ID_x]
 node $MM set      图.mm --id ID_x --text "新文字"
 node $MM add      图.mm --id ID_x --text "新子节点"
+node $MM attr     图.mm --id ID_x [--name sys] [--value 40] [--rm]
+                                             # 读/写/删该节点自己的 <attribute>
 node $MM new      图.mm --from 大纲.md       # 标题/列表 → .mm（批量导入）
 node $MM snapshot 图.mm                      # 手动快照
 node $MM snapshots 图.mm                     # 列快照（保留最近 20 份）
@@ -55,9 +57,25 @@ node $MM snapshots 图.mm                     # 列快照（保留最近 20 份�
 - Freeplane 自己新增的是 `ID_<数字>`
 - 两种都只用不改；要改节点就 `set` / `add`，别手改 ID
 
+## 节点属性
+
+`attr` 只动该节点**自己的** `<attribute>`，子节点里的同名属性不算：
+
+- 不带 `--name`：列出全部属性，一行一个 `NAME=VALUE`
+- 带 `--name` 不带 `--value`：只取这一个值（没有则退出码 1）
+- 带 `--value`：有就改、没有就插；插入点跟 Freeplane 自己的顺序一致（`<edge>`/`<font>` 之后，`<richcontent>`/子节点之前）
+- `--rm`：删掉这一条
+
+`set` / `add` / `attr` 共用同一套写路径：写前 `check`、写前快照、写后独立解析校验、失败自动回滚。
+属性值是纯文本，`&` `<` `"` 由脚本转义。
+
+本仓 `mindmap/游戏/cover.py` 读的归属就写在属性上：
+`<attribute NAME="sys" VALUE="#40"/>`（也接受 `40` / 系统名 / `pkg:x` / `doc:x` / `-`）。
+拆成子图时，子图根节点加 `prefix="true"`，路径会带上根节点的文字。
+
 ## 五条纪律
 
-1. **只改 `--id` 指定的那一处**。不做整份重写——那会冲掉用户在 Freeplane 里加的备注、图标、样式、连线。
+1. **只改 `--id` 指定的那一处**。不做整份重写——那会冲掉用户在 Freeplane 里加的备注、图标、样式、连线。`attr` 同理：只动该节点自己的属性。
 2. **写前 `check` 必须是 OK**。文件本来就有问题就停下，把 `!` 那几行贴给用户，别「顺手修」。
 3. **用户没存盘不写**；写完让他立即「文件 → 重新载入」，否则他内存里还是旧版本，一保存就覆盖。
 4. **加节点用 `add`**，不要把一整句塞进一个节点；一层一个意思，图才读得动。

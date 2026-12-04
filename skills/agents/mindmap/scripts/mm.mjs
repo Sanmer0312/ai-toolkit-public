@@ -13,6 +13,8 @@
 //   node mm.mjs snapshot a.mm                     # 手动快照
 //   node mm.mjs set      a.mm --id ID_x --text "…"   # 只替换该节点 TEXT
 //   node mm.mjs add      a.mm --id ID_x --text "…"   # 给该节点加一个子节点
+//   node mm.mjs attr     a.mm --id ID_x [--name sys] [--value 40] [--rm]
+//                                                   # 读/写/删节点自己的 <attribute>（不动子节点）
 //   node mm.mjs snapshots a.mm                    # 列出快照
 //
 // set / add 会自动快照；写后校验失败则自动回滚并退出码 1。
@@ -183,6 +185,60 @@ function within(n, root, parent) {
   for (let c = n; c; c = parent.get(c)) if (c === root) return true;
   return false;
 }
+
+// ---------- 节点自有属性：只认直接子元素 <attribute>，嵌套节点里的不算 ----------
+function ownSegments(n, nodes) {
+  const i = nodes.indexOf(n);
+  let first = null;
+  let last = null;
+  for (let k = i + 1; k < nodes.length; k++) {
+    if (nodes[k].depth <= n.depth) break;
+    if (first === null) first = nodes[k].start;
+    last = nodes[k].end ?? nodes[k].tagEnd;
+  }
+  const close = n.end - 7;
+  if (first === null) return [[n.tagEnd, close]];
+  const segs = [[n.tagEnd, first]];
+  if (last !== null && last < close) segs.push([last, close]);
+  return segs;
+}
+
+function attrTags(seg, xml) {
+  const out = [];
+  let i = seg[0];
+  const end = seg[1];
+  while (i < end) {
+    const s = xml.indexOf("<attribute", i);
+    if (s < 0 || s >= end) break;
+    if (xml[s + 10] && !/[\s/>]/.test(xml[s + 10])) {
+      i = s + 10;
+      continue;
+    }
+    let j = s + 10;
+    let q = null;
+    while (j < end) {
+      const c = xml[j];
+      if (q) {
+        if (c === q) q = null;
+      } else if (c === '"' || c === "'") q = c;
+      else if (c === ">") break;
+      j++;
+    }
+    if (j >= end) break;
+    let e = j + 1;
+    if (xml[j - 1] !== "/") {
+      const close = xml.indexOf("</attribute>", j);
+      if (close < 0 || close >= end) break;
+      e = close + "</attribute>".length;
+    }
+    out.push({ start: s, end: e, tag: xml.slice(s, e) });
+    i = e;
+  }
+  return out;
+}
+
+const attrNameOf = (t) => (t.match(/\bNAME="([^"]*)"/) || [])[1];
+const attrValueOf = (t) => (t.match(/\bVALUE="([^"]*)"/) || [])[1];
 
 // ---------- 命令 ----------
 if (cmd === "new") {
@@ -459,7 +515,114 @@ if (cmd === "new") {
     process.exit(1);
   }
   console.log(`${cmd === "set" ? "改文字" : "加子节点"} → ${id} : ${text}  (快照 ${snap})`);
+} else if (cmd === "attr") {
+  const pre = check(true);
+  if (!pre.ok) {
+    console.log("拒绝写入：文件本来就有问题");
+    for (const m of pre.msgs) console.log(`  ! ${m}`);
+    process.exit(1);
+  }
+  const xml = pre.xml;
+  const id = arg("--id");
+  const name = arg("--name");
+  const value = arg("--value");
+  const rm = process.argv.includes("--rm");
+  if (!id) {
+    console.error("需要 --id（先 mm tree 看一眼）");
+    process.exit(2);
+  }
+  const target = pre.nodes.find((n) => n.id === id);
+  if (!target) {
+    console.error(`找不到 ID=${id}（先 mm tree 看一眼）`);
+    process.exit(2);
+  }
+  const found = (target.selfClose ? [] : ownSegments(target, pre.nodes)).flatMap((sg) => attrTags(sg, xml));
+  const hit = name === undefined ? [] : found.filter((t) => attrNameOf(t.tag) === name);
+
+  // 只读：attr --id ID_x            列全部属性
+  //       attr --id ID_x --name sys  取值
+  if (name === undefined) {
+    if (!found.length) console.log("（无属性）");
+    for (const t of found) console.log(`${attrNameOf(t.tag) ?? "?"}=${unesc(attrValueOf(t.tag) ?? "")}`);
+    process.exit(0);
+  }
+  if (!rm && value === undefined) {
+    if (!hit.length) {
+      console.log(`（无 ${name}）`);
+      process.exit(1);
+    }
+    for (const t of hit) console.log(unesc(attrValueOf(t.tag) ?? ""));
+    process.exit(0);
+  }
+  if (hit.length > 1) {
+    console.error(`同一节点上有 ${hit.length} 条 NAME="${name}"：先手工清到一条`);
+    process.exit(1);
+  }
+
+  let out;
+  if (rm) {
+    if (!hit.length) {
+      console.log(`（无 ${name}，未改动）`);
+      process.exit(0);
+    }
+    let s = hit[0].start;
+    let e = hit[0].end;
+    const ls = xml.lastIndexOf("\n", s - 1) + 1;
+    if (/^[ \t]*$/.test(xml.slice(ls, s))) {
+      const le = xml.indexOf("\n", e);
+      if (le > -1 && /^[ \t]*$/.test(xml.slice(e, le))) {
+        s = ls;
+        e = le + 1;
+      }
+    }
+    out = xml.slice(0, s) + xml.slice(e);
+  } else if (hit.length === 1) {
+    const old = hit[0].tag;
+    const tag = /\bVALUE="/.test(old)
+      ? old.replace(/\bVALUE="[^"]*"/, `VALUE="${esc(value)}"`)
+      : old.replace(/\s*\/?>$/, ` VALUE="${esc(value)}"/>`);
+    out = xml.slice(0, hit[0].start) + tag + xml.slice(hit[0].end);
+  } else {
+    const lineStart = xml.lastIndexOf("\n", target.start) + 1;
+    const indent = xml.slice(lineStart, target.start).match(/^[ \t]*/)[0];
+    const line = `<attribute NAME="${esc(name)}" VALUE="${esc(value)}"/>`;
+    if (target.selfClose) {
+      const open = xml.slice(target.start, target.tagEnd).replace(/\s*\/>$/, ">");
+      out =
+        xml.slice(0, target.start) +
+        open +
+        "\n" +
+        indent +
+        line +
+        "\n" +
+        indent +
+        "</node>" +
+        xml.slice(target.tagEnd);
+    } else {
+      // Freeplane 自己的顺序是 edge/font → attribute → richcontent → 子节点；
+      // 所以插在第一个 richcontent 或子节点之前，不把 edge/font 挤到下一行。
+      const seg = ownSegments(target, pre.nodes)[0];
+      let at = seg[1];
+      const rich = xml.indexOf("<richcontent", seg[0]);
+      if (rich > -1 && rich < seg[1]) at = rich;
+      out = xml.slice(0, at) + indent + line + "\n" + xml.slice(at);
+    }
+  }
+
+  if (out === xml) {
+    console.log("没有变化，未写盘");
+    process.exit(0);
+  }
+  const snap = snapshot(rm ? "attr-rm" : "attr-set");
+  writeFileSync(file, out);
+  const post = check();
+  if (!post.ok) {
+    copyFileSync(snap, file);
+    console.log(`写后校验失败，已回滚到 ${snap}`);
+    process.exit(1);
+  }
+  console.log(`${rm ? "删属性" : "写属性"} ${name}${rm ? "" : "=" + value} → ${id}  (快照 ${snap})`);
 } else {
-  console.log("用法: node mm.mjs {new|tree|path|leaves|slots|links|stat|lint|check|snapshot|snapshots|set|add} file.mm [--under ID_x] [...]");
+  console.log("用法: node mm.mjs {new|tree|path|leaves|slots|links|stat|lint|check|snapshot|snapshots|set|add|attr} file.mm [--under ID_x] [...]");
   process.exit(2);
 }
