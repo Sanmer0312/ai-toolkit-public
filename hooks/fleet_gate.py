@@ -91,7 +91,7 @@ def main() -> None:
     # PI_SESSION_ID exists only in bash-tool children (pi core dist/core/tools/bash.js),
     # never in a hook process. Claude Code puts it in the payload instead. Without
     # this fallback the gate returned before doing any work: measured 2026-12-06,
-    # zero blocks in every my-game session.
+    # zero blocks in every session of the project it was written for.
     session_id = (
         str(payload.get("session_id") or "")
         or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
