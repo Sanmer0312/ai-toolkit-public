@@ -87,7 +87,16 @@ def main() -> None:
     mode = os.environ.get("FLEET_GATE", "").strip().lower()
     if mode in ("off", "0", "false"):
         return
-    session_id = os.environ.get("PI_SESSION_ID") or ""
+    # pi-code's hook runner exports CLAUDE_CODE_SESSION_ID (hooks/runners.ts:133);
+    # PI_SESSION_ID exists only in bash-tool children (pi core dist/core/tools/bash.js),
+    # never in a hook process. Claude Code puts it in the payload instead. Without
+    # this fallback the gate returned before doing any work: measured 2026-12-06,
+    # zero blocks in every my-game session.
+    session_id = (
+        str(payload.get("session_id") or "")
+        or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        or os.environ.get("PI_SESSION_ID", "")
+    )
     if not session_id:
         return
     root = project_root(payload)
@@ -104,9 +113,14 @@ def main() -> None:
     reasons = []
     for run in runs:
         try:
+            # `fleet gate` decides "watch armed" from PI_SESSION_ID (fleet.mjs
+            # armedWatch), which the hook child does not inherit; hand it the id
+            # the hook itself just resolved.
+            env = {**os.environ, "PI_SESSION_ID": session_id}
             proc = subprocess.run(
                 [node, script, "gate", "--root", root, "--run", run],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8,
+                env=env,
             )
         except Exception:
             continue
