@@ -35,7 +35,7 @@ const RESERVED = new Set(["fleet.json", "RUN", ".gitignore"]);
 
 const COMMANDS = new Set([
   "init", "run", "new", "send", "steer", "follow-up", "abort", "dispatch",
-  "status", "watch", "ready", "report", "list", "forget", "gc", "help",
+  "status", "watch", "ready", "gate", "ack", "report", "list", "forget", "gc", "help",
 ]);
 
 function parseArgv(argv) {
@@ -162,6 +162,16 @@ function writeRegistry(config, registry) {
   mkdirSync(config.stateDir, { recursive: true });
   writeFileSync(config.registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf8");
   ensureGitignore(config);
+}
+
+/** Remember which session owns this run. The Stop hook uses it to decide whether
+ *  THIS session is the dispatcher — a worker's worktree carries a stale `.fleet/`
+ *  snapshot, and a worker must never be gated by its own run's mail. */
+function stampDispatcher(registry) {
+  const sessionId = String(process.env.PI_SESSION_ID || "");
+  if (!sessionId) return registry;
+  const sessionFile = String(process.env.PI_SESSION_FILE || "");
+  return { ...registry, dispatcher: { sessionId, sessionFile, at: new Date().toISOString() } };
 }
 
 /** Keep the machine-local bits out of git, leave the audit trail (TASK/REPORT) in.
@@ -762,7 +772,7 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
     console.log(`[dry-run] would create ${join(config.workersDir, name)}`);
     return entry;
   }
-  writeRegistry(config, { ...registry, workers });
+  writeRegistry(config, stampDispatcher({ ...registry, workers }));
   const taskId = thenPrompt ? newTaskId(name) : null;
   scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined, taskId);
   console.log(`fleet: ${name} -> session ${sessionId} in ${cwd}`);
@@ -791,7 +801,7 @@ async function cmdSend(config, registry, name, flags, type = "prompt") {
     if (taskId) updated.taskId = taskId;
     return updated;
   });
-  writeRegistry(config, { ...registry, workers });
+  writeRegistry(config, stampDispatcher({ ...registry, workers }));
   if (typeof flags.file === "string") {
     console.log(`fleet: sent ${relative(config.root, resolve(flags.file)) || flags.file}`);
   }
@@ -801,6 +811,64 @@ async function cmdAbort(config, registry, name) {
   const worker = findWorker(registry, name);
   await api(config, "POST", `/api/agent/${worker.sessionId}`, { type: "abort" });
   console.log(`fleet: ${name} abort sent`);
+}
+
+/** "I read this report and acted on it." Without it the gate could never tell an
+ *  unread report from one that was merged an hour ago, and would block forever. */
+function cmdAck(config, registry, name) {
+  findWorker(registry, name);
+  const at = new Date().toISOString();
+  const workers = registry.workers.map((w) => (w.name === name ? { ...w, ackedAt: at } : w));
+  writeRegistry(config, stampDispatcher({ ...registry, workers }));
+  console.log(`fleet: ${name} acked at ${localStamp()} — its current report no longer gates a stop`);
+}
+
+/** The Stop gate, asked by the `fleet_gate` hook. Disk-only on purpose: a Stop
+ *  hook has seconds, and the two failures it must catch are both visible without
+ *  pi-web. It blocks a turn from ending when either:
+ *
+ *    - a report is newer than both the last dispatch and the last ack, i.e.
+ *      somebody wrote to the dispatcher and nobody read it (BLOCKED, or a DONE
+ *      that was never merged) — measured 2026-12-05 20:28:47, 15 min of mutual
+ *      waiting on a `SLOT_FREE … REPORT: BLOCKED`;
+ *    - work is in flight (a worker's bg job is running, or a dispatch has no
+ *      report since) while no watch is armed — the wake would be lost, which is
+ *      exactly what happened at 19:59:04 (44 min).
+ *
+ *  A worker that is running its own gate is NOT a blocker: it has a bg job, and
+ *  an armed watch will catch it. Blocking there would make every long gate a
+ *  fight with the hook. */
+function cmdGate(config, registry, flags) {
+  const blockers = [];
+  const jobs = longrunJobs();
+  const watch = armedWatch(jobs);
+  let needWatch = [];
+  for (const worker of registry.workers) {
+    const report = reportInfo(config, worker.name);
+    const inFlight = runningJobsFor(worker, jobs).length > 0;
+    const acked = Date.parse(worker.ackedAt || "");
+    const sent = Date.parse(worker.lastSentAt || "");
+    const floor = Math.max(Number.isFinite(acked) ? acked : 0, Number.isFinite(sent) ? sent : 0);
+    if (report.status && report.mtimeMs > floor && !inFlight) {
+      blockers.push(`${worker.name}: REPORT: ${report.status} is waiting for you (${localStamp(new Date(report.mtimeMs))}) — read it, then \`fleet ack ${worker.name}\``);
+    }
+    if (inFlight || (Number.isFinite(sent) && sent > report.mtimeMs)) needWatch.push(worker.name);
+  }
+  if (needWatch.length && !watch) {
+    blockers.push(`${needWatch.join(", ")} still in flight and NO watch is armed — ending this turn loses the next slot (start \`fleet watch\` and \`bg_wait\` in the same turn, or run it in the foreground)`);
+  }
+  if (flags.json) {
+    console.log(JSON.stringify({ run: config.run, root: config.root, watchArmed: watch ? watch.id : null, blockers }, null, 2));
+    return blockers.length ? EXIT.FAIL : EXIT.OK;
+  }
+  if (blockers.length === 0) {
+    if (flags.verbose) console.log(`fleet gate: clear (${registry.workers.length} worker(s), watch ${watch ? `armed: ${watch.id}` : "not needed"})`);
+    return EXIT.OK;
+  }
+  console.error(`fleet gate: ${blockers.length} thing(s) need you before this turn can end`);
+  for (const blocker of blockers) console.error(`  - ${blocker}`);
+  console.error(`  context: node ~/.agents/skills/fleet/scripts/fleet.mjs status --run ${config.run}`);
+  return EXIT.FAIL;
 }
 
 async function cmdStatus(config, registry, flags) {
@@ -1213,6 +1281,10 @@ function usage() {
   fleet ready [<name>] [--base main] [--json]     merge gate, read from disk only:
                                                  no running bg job, clean tree, commits
                                                  since base, STATUS: DONE. Exit 1 if not.
+  fleet gate [--run <run>] [--json]              stop gate: is anything waiting on you?
+                                                 Exit 1 = yes (the fleet_gate Stop hook
+                                                 blocks the turn on that). No pi-web.
+  fleet ack <name>                               mark its current report handled
   fleet report [<name>] [--lines N | --tail N | --grep <re> | --status-only] [--path <file>]
                                                  no name + --path = read any report file
   fleet list | forget <name>
@@ -1266,6 +1338,8 @@ async function main() {
         case "status": await cmdStatus(config, registry, flags); break;
         case "watch": return await cmdWatch(config, registry, flags);
         case "ready": return await cmdReady(config, registry, positional[0], flags);
+        case "gate": return cmdGate(config, registry, flags);
+        case "ack": cmdAck(config, registry, positional[0]); break;
         case "report": cmdReport(config, registry, positional[0], flags); break;
         case "list": cmdList(config, registry); break;
         case "forget": cmdForget(config, registry, positional[0]); break;

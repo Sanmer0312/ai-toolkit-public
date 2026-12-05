@@ -153,6 +153,27 @@ node $S report w01 --status-only          # 一行：状态 + 行数 + 路径
 2. **`fleet status` 开头就告诉你有没有人在听**：`watch armed (id, 65s)` 或 `NO WATCH ARMED — end this turn now and a slot that frees will be lost`。结束回合前跑一次，比回忆可靠。
 3. **槽位落盘**：每次 `watch` 退出都把事件追加到 `.fleet/<run>/slots.log`，`status` 把「比最后一次派活新」的条目报成 `N slot event(s) newer than the last dispatch`。唤醒丢了也会在下次 `status` 里露头——但**不要指望它叫醒你**，它只是减少「事后才知道」。
 
+### 它现在是闸，不是纪律
+
+`fleet_gate`（`~/.pi/agent/hooks/fleet_gate.py`，注册在 `settings.json` 的 `Stop`，和 `honesty_gate` 并列）在本会话是某个 run 的调度者时，
+于**结束回合前**跑一次 `fleet gate`；命中任一条就 exit 2，理由喂回模型，回合继续：
+
+| 拦住的情况 | 判据（全部读磁盘） |
+|---|---|
+| 有人写给你、你没读 | `REPORT.md` 的 mtime 比 `lastSentAt` 与 `ackedAt` 都新，且该工人没有在跑的后台任务 |
+| 活在路上、没人会叫醒你 | 有工人 in flight（后台任务在跑，或派活后还没有新报告），且本会话没有 armed watch |
+
+所以「读完/合完一份报告」现在有一个结束动作：`fleet ack <name>`。没有它，闸分不清「已处理」和「没看见」——
+这也是它拦得住的原因。
+
+- 退路：`FLEET_GATE=advisory`（只提示不拦）、`FLEET_GATE=off`；`stop_hook_active` 保证一次 stop 只拦一次，不会死循环。
+- 只在「本会话就是那个 run 的 dispatcher」时生效（`fleet.json` 的 `dispatcher.sessionId`）——
+  worktree 里那份 `.fleet` 快照不会把自己的工人锁住。
+- 失败开放：没 `.fleet`、没 node、读不到登记表，一律 exit 0。一个坏掉的闸不能让会话卡死。
+
+本质上这是把「等」从**进程控制流**（`bg_wait` 注册在活着的会话里）换成**磁盘状态 + 游标**（`lastSentAt` / `ackedAt`）——
+Temporal 的 signal、Inngest 的 `step.waitForEvent`、A2A 的 `input-required` 都是同一个形状：状态持久化，唤醒只是优化。
+
 ### 合并闸：`fleet ready`
 
 `watch` 说槽位空了，只说明**回合结束了**，不说明这一单能合。合并前跑：

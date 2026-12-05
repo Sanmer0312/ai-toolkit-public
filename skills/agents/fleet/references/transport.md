@@ -47,6 +47,8 @@ sessionFile          会话文件绝对路径
 | `fleet status [--json] [--context]` | `GET /api/agent/running` + 登记表 + 各 `REPORT.md` + `~/.pi/agent/longrun/jobs` + `slots.log` | `running` / `awaiting` / `idle`，`bg=N` 在跑的后台任务，最后一版 STATUS（`~` = 比派活旧），末尾两行：`watch armed` / `NO WATCH ARMED` 与未处理的槽位事件 |
 | `fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]` | 同上，轮询 | 有槽位就退出并打印 `SLOT_FREE` / `SLOT_DIRTY` / `SLOT_IDLE_NO_REPORT` / `SLOT_AWAITING`；`SLOT_BUSY_BG` 不退出，继续等 |
 | `fleet ready [<name>] [--base main] [--json]` | 纯磁盘：`~/.pi/agent/longrun/jobs/*.json` + `git status` + `git rev-list` + `REPORT.md` | 合并闸。四条全过才 `READY`；否则退出码 1 并逐条打印原因。不需要 pi-web 在线 |
+| `fleet ack <name>` | 写 `ackedAt` | 读完/合完一份报告后的结束动作；没有它 `fleet gate` 会一直拦 |
+| `fleet gate [--run <run>] [--json] [--verbose]` | 纯磁盘：registry + `REPORT.md` + longrun jobs | 退出码 1 = 有事等你（`fleet_gate` Stop hook 就靠这个拦回合）。两条判据：未读报告、in flight 但无 armed watch |
 | `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + `FOR:` / `PENDING:` + STATUS；`FOR:` 与当前单不符会直接标出 |
 | `fleet report --path <file>` | 读任意文件 | 不需要登记，用来读旧台账或写在别处的报告 |
 | `fleet list` / `fleet forget <name>` | 登记表 | `forget` 只删登记，不删会话、不删目录、不删 worktree |
@@ -72,7 +74,7 @@ sessionFile          会话文件绝对路径
 
 ```
 .fleet/RUN                    # 可选，`fleet init` 写
-.fleet/<run>/fleet.json       # 名字 → sessionId、cwd、branch、lastSentAt、lastState、taskId
+.fleet/<run>/fleet.json       # dispatcher{sessionId,sessionFile} + 名字 → sessionId、cwd、branch、lastSentAt、lastState、taskId、ackedAt
 .fleet/<run>/<name>/          # TASK.md / REPORT.md / QUESTIONS.md / ANSWERS.md
 .fleet/<run>/slots.log        # 每次 watch 退出追加一行：时刻 / 事件 / 工人 / 摘要
 ```
