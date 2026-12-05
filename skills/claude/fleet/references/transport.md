@@ -45,7 +45,8 @@ sessionFile          会话文件绝对路径
 | `fleet follow-up <name>` | `{type:"follow_up"}` | 没有工具调用、没有 steer 时才送 |
 | `fleet abort <name>` | `{type:"abort"}` | 停当前这一轮，会话还在 |
 | `fleet status [--json] [--context]` | `GET /api/agent/running` + 登记表 + 各 `REPORT.md` | `running` / `awaiting` / `idle`，最后一版 STATUS，`~` 表示比派活旧 |
-| `fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]` | 同上，轮询 | 有槽位就退出并打印 `SLOT_FREE` / `SLOT_IDLE_NO_REPORT` / `SLOT_AWAITING` |
+| `fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]` | 同上，轮询 | 有槽位就退出并打印 `SLOT_FREE` / `SLOT_DIRTY` / `SLOT_IDLE_NO_REPORT` / `SLOT_AWAITING`；`SLOT_BUSY_BG` 不退出，继续等 |
+| `fleet ready [<name>] [--base main] [--json]` | 纯磁盘：`~/.pi/agent/longrun/jobs/*.json` + `git status` + `git rev-list` + `REPORT.md` | 合并闸。四条全过才 `READY`；否则退出码 1 并逐条打印原因。不需要 pi-web 在线 |
 | `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + STATUS；见下 |
 | `fleet report --path <file>` | 读任意文件 | 不需要登记，用来读旧台账或写在别处的报告 |
 | `fleet list` / `fleet forget <name>` | 登记表 | `forget` 只删登记，不删会话、不删目录、不删 worktree |
@@ -88,9 +89,14 @@ sessionFile          会话文件绝对路径
 | 条件 | 结论 |
 |---|---|
 | 从没派过活（`lastSentAt` 为空） | 不是槽位 |
-| `REPORT.md` 的 mtime 晚于 `lastSentAt` | 槽位，立刻退出（`SLOT_FREE`，带 STATUS） |
+| 空闲，但有 `status: "running"` 的 longrun 任务属于这个会话 | `SLOT_BUSY_BG`，**不退出**。`bg_start` + `bg_wait` 会主动结束回合，`idle` 在这里不代表做完了 |
+| `REPORT.md` 的 mtime 晚于 `lastSentAt`，且树是干净的 | 槽位，立刻退出（`SLOT_FREE`，带 STATUS） |
+| 同上，但工作树有未提交改动 | `SLOT_DIRTY`——它会退，但含义是"去让它提交"，不是"可以合了" |
 | 空闲持续 ≥ `--settle` 秒且没有新报告 | 槽位，但标 `SLOT_IDLE_NO_REPORT`——可能是崩了，先查 `git status` |
 | `awaitingInputSessionIds` 命中 | `SLOT_AWAITING`，有人在等 UI 弹窗 |
+
+后台任务的归属靠 `sessionFile` 对 `sessionId`（pi-longrun 自己记的）；只有旧记录没有这个字段时才回退到 worktree 路径。
+`git status` 里的 "stat 幻影"（`core.autocrlf` + `fscache`，内容一样但报 ` M`）不计入脏。
 
 `--only a,b` 限定本次关注的工人；`--max` 到期退出码 2。
 

@@ -23,6 +23,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
@@ -34,7 +35,7 @@ const RESERVED = new Set(["fleet.json", "RUN", ".gitignore"]);
 
 const COMMANDS = new Set([
   "init", "run", "new", "send", "steer", "follow-up", "abort", "dispatch",
-  "status", "watch", "report", "list", "forget", "gc", "help",
+  "status", "watch", "ready", "report", "list", "forget", "gc", "help",
 ]);
 
 function parseArgv(argv) {
@@ -323,6 +324,169 @@ function humanBytes(n) {
   return `${(n / 1024).toFixed(0)} KB`;
 }
 
+// ---------------------------------------------------------------- work in flight
+
+/** pi-longrun writes one JSON per background job here. `status: "running"` plus
+ *  `sessionFile` is the only on-disk proof that a worker still has work in flight.
+ *
+ *  Why this matters: `bg_start` + `bg_wait` makes the worker END ITS TURN, so
+ *  pi-web reports `idle` while a multi-minute suite is still running. Measured
+ *  2026-12-05 in a Godot repo: worker idle at 15:54:42 with a 1814-case unit run
+ *  in flight until 15:59:45; the dispatcher read `idle` + a fresh REPORT as
+ *  "finished", ran `git add -A && git commit` inside that worker's worktree at
+ *  15:56:12 and merged. The worker kept working for another 25 minutes; its last
+ *  commit never reached main. A running job record would have blocked it. */
+const LONGRUN_JOBS = join(homedir(), ".pi", "agent", "longrun", "jobs");
+
+function longrunJobs(dir = process.env.PI_LONGRUN_JOBS || LONGRUN_JOBS) {
+  if (!existsSync(dir)) return [];
+  const jobs = [];
+  for (const entry of readdirSync(dir)) {
+    if (!entry.endsWith(".json")) continue;
+    try {
+      const job = JSON.parse(readFileSync(join(dir, entry), "utf8"));
+      if (job && job.status === "running") jobs.push(job);
+    } catch {
+      // A half-written or truncated job file is not a running job.
+    }
+  }
+  return jobs;
+}
+
+/** Which running jobs belong to this worker. The session file is authoritative
+ *  (pi-longrun records the owner). The worktree path is the fallback for records
+ *  written before that field existed — but only when the record has no session,
+ *  otherwise the dispatcher's own jobs in a shared root would be attributed. */
+function runningJobsFor(worker, jobs) {
+  const sessionId = String(worker.sessionId || "");
+  const cwd = worker.cwd ? resolve(worker.cwd).toLowerCase() : "";
+  return jobs.filter((job) => {
+    const file = String(job.sessionFile || "");
+    if (file) return Boolean(sessionId) && file.includes(sessionId);
+    return Boolean(cwd) && job.cwd && resolve(job.cwd).toLowerCase() === cwd;
+  });
+}
+
+/** Uncommitted work in the worker's own tree, minus stat phantoms.
+ *  This machine runs `core.autocrlf=true` + `core.fscache=true`, so a linked
+ *  worktree can report ` M path` for content that is byte-identical (measured:
+ *  10 such files in one tree). A modified entry with an empty `diff --numstat`
+ *  is that phantom; untracked/added/deleted paths always count. */
+function worktreeChanges(cwd) {
+  if (!cwd || !existsSync(cwd)) return null;
+  const porcelain = gitSafe(["-c", "core.quotepath=false", "status", "--porcelain"], cwd);
+  if (!porcelain.ok) return null;
+  const rows = porcelain.out.split(/\r?\n/).filter((line) => line.trim());
+  if (rows.length === 0) return { changed: [], phantom: 0 };
+  const real = new Set();
+  for (const args of [["diff", "--numstat"], ["diff", "--cached", "--numstat"]]) {
+    const stat = gitSafe(["-c", "core.quotepath=false", ...args], cwd);
+    for (const line of stat.out.split(/\r?\n/)) {
+      const path = line.split("\t")[2];
+      if (path) real.add(path.trim());
+    }
+  }
+  const changed = [];
+  let phantom = 0;
+  for (const row of rows) {
+    const code = row.slice(0, 2);
+    const path = row.slice(3).trim().replace(/^"|"$/g, "");
+    const modifiedOnly = code === " M" || code === "M " || code === "MM";
+    if (modifiedOnly && !real.has(path)) { phantom += 1; continue; }
+    changed.push(path);
+  }
+  return { changed, phantom };
+}
+
+/** One worker's merge gate, read entirely from disk so it works with pi-web down.
+ *  Blockers are the four ways a branch is not ready to enter the base: work still
+ *  running, work not committed, no commit at all, or a report that does not say
+ *  DONE. A report older than HEAD is only a warning — the documented order is
+ *  "commit WIP -> gate -> write REPORT -> commit again", so the last commit
+ *  legitimately lands after the report. */
+function readyRow(config, worker, base, jobs) {
+  const checks = [];
+  const add = (level, text) => checks.push({ level, text });
+
+  const inFlight = runningJobsFor(worker, jobs);
+  if (inFlight.length) add("FAIL", `background job ${inFlight.map((job) => job.id).join(", ")} still running`);
+  else add("OK", "no running background job");
+
+  const changes = worktreeChanges(worker.cwd);
+  if (changes === null) add("FAIL", `cannot read git status in ${worker.cwd}`);
+  else if (changes.changed.length) {
+    const sample = changes.changed.slice(0, 4).join(", ");
+    const more = changes.changed.length > 4 ? ` … (+${changes.changed.length - 4})` : "";
+    add("FAIL", `${changes.changed.length} uncommitted path(s): ${sample}${more}`);
+  } else add("OK", `working tree clean${changes.phantom ? ` (${changes.phantom} stat phantom(s) ignored)` : ""}`);
+
+  const branch = gitSafe(["rev-parse", "--abbrev-ref", "HEAD"], worker.cwd).out.trim();
+  const count = gitSafe(["rev-list", "--count", `${base}..HEAD`], worker.cwd);
+  const commits = Number((count.out || "").trim());
+  if (!count.ok) add("FAIL", `base "${base}" is not a valid ref in ${worker.cwd} (pass --base)`);
+  else if (!Number.isFinite(commits) || commits === 0) add("FAIL", `no commit on ${branch || "HEAD"} since ${base}`);
+  else add("OK", `${commits} commit(s) on ${branch} since ${base}`);
+
+  const report = reportInfo(config, worker.name);
+  const status = report.status || "";
+  if (!status) add("FAIL", "REPORT.md missing or has no STATUS line");
+  else if (/^VERIFYING/i.test(status)) add("FAIL", `STATUS: ${status} — the worker has not finished verifying`);
+  else if (/^BLOCKED/i.test(status)) add("FAIL", `STATUS: ${status} — read QUESTIONS.md before merging`);
+  else add("OK", `STATUS: ${status}`);
+
+  const headSeconds = Number(gitSafe(["log", "-1", "--format=%ct"], worker.cwd).out.trim());
+  if (report.mtimeMs && Number.isFinite(headSeconds) && headSeconds > 0) {
+    const headMs = headSeconds * 1000;
+    if (report.mtimeMs < headMs) {
+      add("WARN", `REPORT.md (${localStamp(new Date(report.mtimeMs))}) is older than HEAD (${localStamp(new Date(headMs))}) — it may describe an earlier tree`);
+    }
+  }
+
+  return { branch, checks, blockers: checks.filter((check) => check.level === "FAIL").length };
+}
+
+async function cmdReady(config, registry, name, flags) {
+  const base = typeof flags.base === "string" ? flags.base : "main";
+  const workers = name ? [findWorker(registry, name)] : registry.workers;
+  if (workers.length === 0) fail("no workers registered");
+  const jobs = longrunJobs();
+  const rows = workers.map((worker) => ({ worker, ...readyRow(config, worker, base, jobs) }));
+
+  if (flags.json) {
+    console.log(JSON.stringify({
+      base,
+      workers: rows.map((row) => ({
+        name: row.worker.name,
+        cwd: row.worker.cwd,
+        branch: row.branch,
+        ready: row.blockers === 0,
+        checks: row.checks,
+      })),
+    }, null, 2));
+    return rows.some((row) => row.blockers) ? EXIT.FAIL : EXIT.OK;
+  }
+
+  const width = Math.max(4, ...rows.map((row) => row.worker.name.length));
+  const verbose = Boolean(name) || rows.length <= 3;
+  console.log(`fleet ready: base=${base}  ${rows.length} worker(s)`);
+  for (const row of rows) {
+    const verdict = row.blockers === 0 ? "READY" : "NOT READY";
+    console.log(`${row.worker.name.padEnd(width)}  ${verdict.padEnd(9)}  ${(row.branch || "-").padEnd(18)}  ${row.worker.cwd}`);
+    for (const check of row.checks) {
+      if (!verbose && check.level === "OK") continue;
+      const tag = { OK: "ok", FAIL: "FAIL", WARN: "warn" }[check.level] || check.level;
+      console.log(`   [${tag}] ${check.text}`);
+    }
+  }
+  const blocked = rows.filter((row) => row.blockers);
+  if (blocked.length) {
+    console.log(`fleet ready: ${blocked.length}/${rows.length} not ready — do not merge, and do not commit in the worker's worktree.`);
+    return EXIT.FAIL;
+  }
+  console.log(`fleet ready: ${rows.length}/${rows.length} ready — safe to merge.`);
+  return EXIT.OK;
+}
+
 /** Create a worktree for a worker, or reuse one that already sits there. */
 function ensureWorktree(config, name, flags) {
   const repoName = basename(config.root);
@@ -512,9 +676,11 @@ async function cmdAbort(config, registry, name) {
 
 async function cmdStatus(config, registry, flags) {
   const { running, awaiting } = await runningSet(config);
+  const jobs = longrunJobs();
   const rows = [];
   for (const worker of registry.workers) {
     const report = reportInfo(config, worker.name);
+    const inFlight = runningJobsFor(worker, jobs);
     const row = {
       name: worker.name,
       sessionId: worker.sessionId,
@@ -524,6 +690,8 @@ async function cmdStatus(config, registry, flags) {
       report: report.status,
       reportFresh: isFresh(worker, report),
       lastState: worker.lastState || "",
+      backgroundRunning: inFlight.length,
+      backgroundJobs: inFlight.map((job) => job.id),
     };
     if (flags.context) {
       row.contextPercent = (await stateOf(config, worker.sessionId))?.contextPercent ?? null;
@@ -547,11 +715,17 @@ async function cmdStatus(config, registry, flags) {
     const report = row.report ? `${staleMark}${row.report}` : "-";
     const context = Number.isFinite(row.contextPercent) ? ` ctx=${row.contextPercent}%` : "";
     const disk = flags.disk ? ` disk=${humanBytes(row.diskBytes)}` : "";
+    const bg = row.backgroundRunning ? `bg=${row.backgroundRunning}` : "";
     console.log(
-      `${row.name.padEnd(width)}  ${row.state.padEnd(8)}  ${report.padEnd(10)}  ${(row.branch || "-").padEnd(18)}  ${row.cwd}${context}${disk}`,
+      `${row.name.padEnd(width)}  ${row.state.padEnd(8)}  ${bg.padEnd(5)}  ${report.padEnd(10)}  ${(row.branch || "-").padEnd(18)}  ${row.cwd}${context}${disk}`,
     );
   }
   const busy = rows.filter((r) => r.state === "running").length;
+  const inFlight = rows.filter((r) => r.backgroundRunning > 0).length;
+  if (inFlight) {
+    console.log(`fleet: ${inFlight} worker(s) have a background job running — idle in pi-web, not finished. ` +
+      "`fleet ready <name>` refuses to call them mergeable.");
+  }
   if (flags.disk) {
     const total = rows.reduce((sum, r) => sum + (Number.isFinite(r.diskBytes) ? r.diskBytes : 0), 0);
     console.log(`fleet: worktree disk ${humanBytes(total)} across ${rows.length} worker(s)`);
@@ -576,6 +750,7 @@ async function cmdWatch(config, registry, flags) {
 
   console.log(`fleet: run=${config.run} watching ${workers.map((w) => w.name).join(", ")}`);
   const idleSince = new Map();
+  const busyReported = new Set();
   const deadline = Date.now() + max * 1000;
   let lastLine = "";
 
@@ -603,18 +778,48 @@ async function cmdWatch(config, registry, flags) {
       if (!idleSince.has(row.worker.name)) idleSince.set(row.worker.name, now);
     }
 
+    // 0) An idle worker with a running background job is NOT a free slot.
+    //    `bg_start` + `bg_wait` ends the turn on purpose, so pi-web says idle while
+    //    the worker's own gate is still running. Treating that as "finished" is how
+    //    a dispatcher commits into a live worktree (measured; see longrunJobs above).
+    const jobs = longrunJobs();
+    const jobsByWorker = new Map(states.map((row) => [row.worker.name, runningJobsFor(row.worker, jobs)]));
+    const withWork = idle
+      .map((row) => ({ row, jobs: jobsByWorker.get(row.worker.name) || [] }))
+      .filter((entry) => entry.jobs.length > 0);
+    for (const entry of withWork) {
+      if (busyReported.has(entry.row.worker.name)) continue;
+      console.log(`[fleet] SLOT_BUSY_BG ${entry.row.worker.name} — bg ${entry.jobs.map((job) => job.id).join(", ")} still running ` +
+        "(the turn ended, the work did not); waiting, do not merge");
+      busyReported.add(entry.row.worker.name);
+    }
+    for (const name of [...busyReported]) {
+      if (!withWork.some((entry) => entry.row.worker.name === name)) busyReported.delete(name);
+    }
+    const free = idle.filter((row) => !withWork.some((entry) => entry.row === row));
+
     // 1) A report newer than the dispatch is the unambiguous "this task is over"
     //    signal. It fires at once: the worker may have finished before watch started.
-    const reported = idle.find((row) => row.fresh);
+    //    It still gets split: a fresh report over uncommitted work is not a merge
+    //    candidate — it is "the worker stopped writing and left the tree dirty".
+    const reported = free.find((row) => row.fresh);
     if (reported) {
       const label = reported.report.status ? ` REPORT: ${reported.report.status}` : " (no STATUS line)";
+      const changes = worktreeChanges(reported.worker.cwd);
+      if (changes && changes.changed.length > 0) {
+        const sample = changes.changed.slice(0, 3).join(", ");
+        const more = changes.changed.length > 3 ? ` … (+${changes.changed.length - 3})` : "";
+        console.log(`[fleet] SLOT_DIRTY ${reported.worker.name} —${label}; ${changes.changed.length} uncommitted path(s): ${sample}${more}`);
+        console.log("[fleet] it stopped writing but did not commit; make it commit — never `git add -A` in its worktree. `fleet ready` will refuse.");
+        return EXIT.OK;
+      }
       console.log(`[fleet] SLOT_FREE ${reported.worker.name} —${label}; read its REPORT.md, then dispatch the next task`);
       return EXIT.OK;
     }
 
     // 2) Idle with no fresh report: the worker either just cold-started or died.
     //    Neither is safe to react to instantly, so wait out the settle window.
-    const stalled = idle.find((row) => now - (idleSince.get(row.worker.name) ?? now) >= settle * 1000);
+    const stalled = free.find((row) => now - (idleSince.get(row.worker.name) ?? now) >= settle * 1000);
     if (stalled) {
       console.log(`[fleet] SLOT_IDLE_NO_REPORT ${stalled.worker.name} (idle ${settle}s, REPORT.md is missing or older than the last dispatch)`);
       console.log("[fleet] check its git status and session log before assuming it finished");
@@ -623,7 +828,10 @@ async function cmdWatch(config, registry, flags) {
 
     // Workers that were never dispatched are not slots — they are just registered.
     const line = states
-      .map((row) => `${row.worker.name}=${row.state}${row.worker.lastSentAt ? "" : "(unassigned)"}`)
+      .map((row) => {
+        const bg = (jobsByWorker.get(row.worker.name) || []).length ? "(bg)" : "";
+        return `${row.worker.name}=${row.state}${bg}${row.worker.lastSentAt ? "" : "(unassigned)"}`;
+      })
       .join(" ");
     if (line !== lastLine) {
       console.log(`[fleet] ${line}`);
@@ -788,7 +996,7 @@ async function cmdGc(config, flags) {
   }
 
   if (apply) {
-    for (const { run, stateDir, registry } of runs) {
+    for (const { stateDir, registry } of runs) {
       const registryPath = join(stateDir, "fleet.json");
       if (!existsSync(registryPath)) continue;
       writeRegistry({ ...config, stateDir, registryPath }, registry);
@@ -824,9 +1032,15 @@ function usage() {
   fleet follow-up <name> --file <path> | --message <text>
                                                  run after the worker goes idle
   fleet abort <name>                             stop the current turn
-  fleet status [--json] [--context]              state + last STATUS + staleness
+  fleet status [--json] [--context]              state + running bg jobs + last STATUS
+                                                 + staleness
   fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]
-                                                 exit when a slot frees or a worker asks
+                                                 exit when a slot frees or a worker asks;
+                                                 SLOT_BUSY_BG keeps waiting while the
+                                                 worker's own bg job is still running
+  fleet ready [<name>] [--base main] [--json]     merge gate, read from disk only:
+                                                 no running bg job, clean tree, commits
+                                                 since base, STATUS: DONE. Exit 1 if not.
   fleet report [<name>] [--lines N | --tail N | --grep <re> | --status-only] [--path <file>]
                                                  no name + --path = read any report file
   fleet list | forget <name>
@@ -879,6 +1093,7 @@ async function main() {
         case "abort": await cmdAbort(config, registry, positional[0]); break;
         case "status": await cmdStatus(config, registry, flags); break;
         case "watch": return await cmdWatch(config, registry, flags);
+        case "ready": return await cmdReady(config, registry, positional[0], flags);
         case "report": cmdReport(config, registry, positional[0], flags); break;
         case "list": cmdList(config, registry); break;
         case "forget": cmdForget(config, registry, positional[0]); break;

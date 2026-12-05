@@ -23,7 +23,7 @@ description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行�
 
 | 角色 | 是谁 | 只做什么 | 绝不做什么 |
 |---|---|---|---|
-| 调度 | 你（当前会话） | 写 TASK、派活、读 REPORT、合并、反向 sync、跑合并后全量、维护台账 | 不写实现代码、不替工人改文件 |
+| 调度 | 你（当前会话） | 写 TASK、派活、读 REPORT、合并、反向 sync、跑合并后全量、维护台账 | 不写实现代码、不替工人改文件；**不在工人的 worktree 里 `git add`/`commit`/`merge`** |
 | 工人 | `fleet` 起的顶级会话 | 按 TASK 改自己路径内的文件、跑自己的闸、写 REPORT | 不碰共享文件、不 push、不 merge、不改别人的 TASK |
 | 观察 | 一个只读工人（`references/observe.md`） | 整局真跑，交带 `path:line` 的问题清单 | 不修任何 bug、不提交 |
 
@@ -119,7 +119,9 @@ node $S report w01 --status-only          # 一行：状态 + 行数 + 路径
 
 | 信号 | 含义 | 动作 |
 |---|---|---|
-| `SLOT_FREE <name> — REPORT: DONE` | REPORT.md 比最后一次派活新 | 正常收活：读 AC 表 → 验 → 合并 |
+| `SLOT_FREE <name> — REPORT: DONE` | REPORT.md 比最后一次派活新、树是干净、没有在跑的后台任务 | 正常收活：读 AC 表 → 验 → 合并 |
+| `SLOT_BUSY_BG <name>` | 回合结束了，但工人自己的后台任务还在跑 | 继续等。这是本流程最贵的误判：`bg_start` + `bg_wait` 的设计就是**结束回合**，pi-web 这时报 `idle` |
+| `SLOT_DIRTY <name>` | 报告更新了，工作树里还有未提交改动 | 让它自己提交。**不要** `git add -A` 替它提 |
 | `SLOT_FREE <name> — REPORT: BLOCKED` | 同上，但工人卡住了 | 读 QUESTIONS.md / 缺口段，写 ANSWERS.md 再 `send` |
 | `SLOT_IDLE_NO_REPORT <name>` | 空闲超过 `--settle`，但 REPORT 没更新 | **先查副作用**：`git status`、会话日志；不要当成做完了 |
 | `SLOT_AWAITING <name>` | pi-web 有弹窗在等人（权限/选择） | 去那个会话点一下，它不是"工人提问" |
@@ -130,6 +132,31 @@ node $S report w01 --status-only          # 一行：状态 + 行数 + 路径
 - `bg_start` + `bg_wait` **必须在同一回合**。先 `bg_start` 再结束回合，唤醒不会来——这是本机踩过三次的坑（w14 / w00 / w41）：进程还在，但没人接住它。
 - `watch` 退出码：`0` 有槽位、`2` 超时全在跑、`3` 连不上 pi-web。三种都要看，别把 2 当成 0。
 - 合并后跑一次全量，再补派。**不要让工人的绿灯代替合并后的绿灯**——同一棵树上的两个人各自绿，合起来红过很多次。
+
+### 合并闸：`fleet ready`
+
+`watch` 说槽位空了，只说明**回合结束了**，不说明这一单能合。合并前跑：
+
+```bash
+node $S ready <name>     # 一个工人
+node $S ready            # 全部登记过的工人（合并队列）
+```
+
+四条全过才 `READY`，任一条不过退出码 1：
+
+| 判据 | 为什么（全是踩过的） |
+|---|---|
+| 没有 running 的 longrun 后台任务 | `bg_start` + `bg_wait` 让工人结束回合，pi-web 显示 `idle`，而它自己的闸还在跑 |
+| `git status` 干净（stat 幻影不算） | 脏树 = 工人还在写；在别人树上提交，会把它下一段工作劈成两半 |
+| 分支相对 `--base main` 至少一个提交 | 报告写 DONE 而分支没提交，这套流程里出现过三次 |
+| 末行 `STATUS: DONE` | `VERIFYING` / `BLOCKED` 都不是能合的状态 |
+
+判定全部从磁盘读（`~/.pi/agent/longrun/jobs/*.json` + `git` + `REPORT.md`），pi-web 挂了也能跑。
+`SLOT_BUSY_BG` 不会退出，会一直等到那个后台任务结束——所以「跑完闸再收工」的工人不会被当成空槽位。
+
+**一次实测（2026-12-05，Godot 仓）**：工人 15:54:42 在 `bg_wait` 上结束回合（自己的 1814 例单元全量跑到 15:59:45），
+调度 15:56:12 读到 `idle` + 新报告，进它的树 `git add -A && git commit` 并合并；
+工人随后又干了 25 分钟，最后一个提交始终没进 main。两条新判据（后台任务、脏树）都能挡住这一幕。
 
 ### 合并之后：把 main 反向合回还没收工的 worktree
 
@@ -219,6 +246,7 @@ node $S status --disk           # 当前工人的树各占多少
 ## 不做的事
 
 - 不 push（用户没说推就不推）
+- 不在工人的 worktree 里 `add` / `commit` / `merge`：脏树是「它还在写」，不是「它忘了提」；它没提交就让它提交，或下一单催它
 - 不 merge 别人的分支
 - 不删已提交的文件
 - 不把可调数值写进代码（进数据文件）

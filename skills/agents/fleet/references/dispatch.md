@@ -36,7 +36,7 @@
 
 ```
 写入路径（绝对路径）：<repo>\.fleet\<run>\<name>\REPORT.md
-末尾：STATUS: DONE | BLOCKED
+末尾：STATUS: DONE | BLOCKED | VERIFYING
 回复：≤15 行（做了什么 / 验了什么 / 留了什么缺口）
 ```
 
@@ -79,7 +79,22 @@
 4. 再提交一次
 ```
 
-`bg_start` 之后**结束回合**＝这一轮没做：唤醒不会来。三种合法收尾——前台跑完 / `timeout` 掐掉并写清卡在哪 / 分回合但先提交、先写 REPORT。
+`bg_start` 之后**不接 `bg_wait` 就结束回合**＝这一轮没做：唤醒不会来。三种合法收尾——前台跑完 / `timeout` 掐掉并写清卡在哪 / 分回合但先提交、先写 `STATUS: VERIFYING`。
+
+### `STATUS: DONE` 不是一行字，是三条机械判据
+
+闸在跑就写 `STATUS: VERIFYING`，跑完才改 `DONE`。调度会用 `fleet ready` 复核，对不上就不合：
+
+| 条件 | 怎么查 |
+|---|---|
+| 没有 running 的后台任务 | `~/.pi/agent/longrun/jobs/*.json` 里 `status: "running"` 且 `sessionFile` 是你的会话 |
+| 工作树干净 | `git status --porcelain` 为空（本机的 stat 幻影不算：`git diff --numstat` 为空的 ` M`） |
+| 分支相对 `main` 有提交 | `git rev-list --count main..HEAD` > 0 |
+
+三条都满足才写 `DONE`。已经出现过三次「REPORT 写 DONE、分支上一个提交都没有」，那时调度只能替工人提交——这会打乱工人自己的提交记录。
+
+**跑闸期间结束回合是合法的，但要写 `VERIFYING` 而不是 `DONE`。** 调度看到 `VERIFYING` 或一个 running 的后台任务，会继续等；
+看到 `DONE` 才会来收活。
 
 ## 模板
 
@@ -107,7 +122,7 @@
 
 ## 返回
 REPORT.md（绝对路径）：AC 覆盖表（每条写"怎么验的"）、自决表、待登记、证据路径。
-末行 STATUS: DONE 或 STATUS: BLOCKED。
+末行 STATUS: DONE（已提交 + 树干净 + 无后台任务）、STATUS: VERIFYING（闸/全量还在跑）或 STATUS: BLOCKED。
 最后一条回复不超过 15 行：做了什么 / 验了什么 / 留了什么缺口。
 ```
 
