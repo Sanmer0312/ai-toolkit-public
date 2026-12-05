@@ -12,6 +12,13 @@ Two refusals:
    revision was never reviewed. Uses the repository's own
    `.claude/scripts/review-receipts.sh check`, when that script exists.
 
+One narrower refusal follows, for the always-loaded memory file:
+
+3. NARRATIVE IN AGENTS.md. A line added there that carries both a date and a
+   verdict word ("实测", "PASS", "验证通过"), with no pointer to where the detail
+   lives, is refused. The file is read in every session, so such a line keeps
+   asserting something about a build that has since moved on.
+
 Everything else is allowed, and any failure inside the hook allows the write.
 """
 
@@ -41,6 +48,15 @@ DATE_WORDING = re.compile(r"不得|不要|禁止|未来的日期|将来日期", 
 SCHED_LINE = re.compile(r"(?:^|[·|]\s*)expires[:\s]", re.I)
 
 MARKS_A_MISTAKE = re.compile(r"更正|有误|写错|误记|误标|实为|原记|错写成|而不是|从未出现|不存在的日期", re.I)
+
+# The always-loaded memory file is where a dated verdict turns into a fact that
+# outlives its evidence. Narrow on purpose: a date AND a verdict word on the same
+# line, no pointer to where the detail lives, no exemption marker.
+AGENTS_MD_RE = re.compile(r"(?:^|[\\/])AGENTS\.md$", re.I)
+NARRATIVE_DATE = re.compile(r"20\d{2}-\d{2}-\d{2}")
+NARRATIVE_MARK = re.compile(r"实测|复验|验证通过|跑通|PASS", re.I)
+NARRATIVE_POINTER = re.compile(r"README|archive|patches/|docs/", re.I)
+NARRATIVE_EXEMPT = re.compile(r"计划|截止|排期|更正|有误|实为|原记|不得|禁止|示例|bak-", re.I)
 
 
 def collect_texts(payload: dict) -> list[tuple[str, str]]:
@@ -91,6 +107,33 @@ def check_future_dates(texts: list[tuple[str, str]], path: str) -> None:
             + "\n".join(f"- {hit}" for hit in hits)
             + "\n如果这确实是将来日期（计划、截止、排期），把该行改写成「计划 " 
             + today[:4] + "-…」再写；如果它本该是今天，改成 " + today + "。"
+        )
+
+
+def check_memory_narrative(texts: list[tuple[str, str]], path: str) -> None:
+    """AGENTS.md loads in every session, so a dated verdict inside it keeps making
+    a claim after the build it described is gone. Refuse only that shape: the
+    line must carry a date AND a verdict word, must not point at where the detail
+    lives, and must not be marked as a plan, a correction, an example, or a named
+    backup file ("run.ts.bak-2026-11-30" is a filename, not a claim)."""
+    if not path or not AGENTS_MD_RE.search(path.replace("\\", "/")):
+        return
+    hits: list[str] = []
+    for text, label in texts:
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if not (NARRATIVE_DATE.search(line) and NARRATIVE_MARK.search(line)):
+                continue
+            if NARRATIVE_POINTER.search(line) or NARRATIVE_EXEMPT.search(line):
+                continue
+            hits.append(f"{label} 第 {lineno} 行：{line.strip()[:100]}")
+    if hits:
+        block(
+            "常驻记忆闸门：AGENTS.md 只收判据、可复制的命令、指针。下面这些行把带日期的验证叙事"
+            "写进去了（日期 + 实测/PASS 一类结论词，且没有指向 README / archive）——"
+            "这份文件每个会话都加载，升级之后它仍会被当成当前事实。\n"
+            + "\n".join(f"- {hit}" for hit in hits)
+            + "\n改法二选一：① 过程写进 patches/*/README.md 或 docs/pi-support/archive/，这里留一行指针；"
+            "② 若这句本身就是判据，去掉日期和「实测/PASS」这类结论词，只留结论。"
         )
 
 
@@ -164,6 +207,7 @@ def main() -> None:
     if not texts:
         return
     check_future_dates(texts, path)
+    check_memory_narrative(texts, path)
     check_approved(payload, texts, path, cwd)
 
 
