@@ -44,7 +44,7 @@ sessionFile          会话文件绝对路径
 | `fleet steer <name> --file\|--message` | `{type:"steer"}` | 当前工具跑完后、下次模型调用前送到 |
 | `fleet follow-up <name>` | `{type:"follow_up"}` | 没有工具调用、没有 steer 时才送 |
 | `fleet abort <name>` | `{type:"abort"}` | 停当前这一轮，会话还在 |
-| `fleet status [--json] [--context]` | `GET /api/agent/running` + 登记表 + 各 `REPORT.md` | `running` / `awaiting` / `idle`，最后一版 STATUS，`~` 表示比派活旧 |
+| `fleet status [--json] [--context]` | `GET /api/agent/running` + 登记表 + 各 `REPORT.md` + `~/.pi/agent/longrun/jobs` + `slots.log` | `running` / `awaiting` / `idle`，`bg=N` 在跑的后台任务，最后一版 STATUS（`~` = 比派活旧），末尾两行：`watch armed` / `NO WATCH ARMED` 与未处理的槽位事件 |
 | `fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]` | 同上，轮询 | 有槽位就退出并打印 `SLOT_FREE` / `SLOT_DIRTY` / `SLOT_IDLE_NO_REPORT` / `SLOT_AWAITING`；`SLOT_BUSY_BG` 不退出，继续等 |
 | `fleet ready [<name>] [--base main] [--json]` | 纯磁盘：`~/.pi/agent/longrun/jobs/*.json` + `git status` + `git rev-list` + `REPORT.md` | 合并闸。四条全过才 `READY`；否则退出码 1 并逐条打印原因。不需要 pi-web 在线 |
 | `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + `FOR:` / `PENDING:` + STATUS；`FOR:` 与当前单不符会直接标出 |
@@ -74,6 +74,7 @@ sessionFile          会话文件绝对路径
 .fleet/RUN                    # 可选，`fleet init` 写
 .fleet/<run>/fleet.json       # 名字 → sessionId、cwd、branch、lastSentAt、lastState、taskId
 .fleet/<run>/<name>/          # TASK.md / REPORT.md / QUESTIONS.md / ANSWERS.md
+.fleet/<run>/slots.log        # 每次 watch 退出追加一行：时刻 / 事件 / 工人 / 摘要
 ```
 
 `taskId` 是当前这一单的编号（`<name>@<YYYYMMDD-HHMMSS>`）：`dispatch`/`send --prompt` 换新，`steer`/`follow-up` 不动。
@@ -105,6 +106,18 @@ REPORT 的 `PENDING:` 行（VERIFYING 时）说明它在等什么。
 `git status` 里的 "stat 幻影"（`core.autocrlf` + `fscache`，内容一样但报 ` M`）不计入脏。
 
 `--only a,b` 限定本次关注的工人；`--max` 到期退出码 2。
+
+**槽位会丢。** `bg_start` 与 `bg_wait` 不在同一回合时，`watch` 照样会在槽位到达时退出并打印，但没人接住——进程已结束，唤醒无处可去。
+所以每次 `watch` 退出都会往 `slots.log` 追一行；`fleet status` 把「时刻晚于该工人最后一次派活」的条目列为未处理：
+
+```
+fleet: watch armed (w4-spawn-watch4-5133, 65s) — a free slot will wake this session
+fleet: 2 slot event(s) newer than the last dispatch — nobody acted on these:
+  20:28:47  SLOT_FREE w4-spawn  REPORT: BLOCKED
+```
+
+`watch armed` 的判据：`~/.pi/agent/longrun/jobs` 里有一个 `status: "running"`、`command` 含 `fleet.mjs watch`、`sessionFile` 含本会话 `PI_SESSION_ID` 的任务。
+没有它时，结束回合就等于把下一个槽位丢掉；无事可做时直接跑前台 `watch`，结构上丢不了。
 
 ## 三个已知边界
 

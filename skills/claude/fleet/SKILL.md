@@ -134,6 +134,25 @@ node $S report w01 --status-only          # 一行：状态 + 行数 + 路径
 - `watch` 退出码：`0` 有槽位、`2` 超时全在跑、`3` 连不上 pi-web。三种都要看，别把 2 当成 0。
 - 合并后跑一次全量，再补派。**不要让工人的绿灯代替合并后的绿灯**——同一棵树上的两个人各自绿，合起来红过很多次。
 
+### 没人接的槽位 = 两边一起等
+
+这是本流程唯一的**静默死锁**，而且 2026-12-05 又发生了一次（44 分钟）：
+
+```
+19:58:53  调度 bg_start watch --only w4-spawn
+19:59:04  调度发完总结就结束回合 —— 没有 bg_wait
+20:28:47  watch 打出 SLOT_FREE w4-spawn — REPORT: BLOCKED，退出 0，没人接
+20:43     用户打字，调度才醒
+```
+
+两边都没错：工人写 `BLOCKED` 等在 `QUESTIONS.md` 里；调度以为自己在等工人。丢的不是信号，是**等待本身没挂上**。
+
+三条对策，按可靠性排序：
+
+1. **无事可做时用前台 `watch`**（不加 `bg_start`）。整个回合就耗在等上，`--max` 封顶，**结构上丢不了**。只有在等的同时还有别的活时才用 `bg_start`，并且`bg_wait` 必须在同一回合。
+2. **`fleet status` 开头就告诉你有没有人在听**：`watch armed (id, 65s)` 或 `NO WATCH ARMED — end this turn now and a slot that frees will be lost`。结束回合前跑一次，比回忆可靠。
+3. **槽位落盘**：每次 `watch` 退出都把事件追加到 `.fleet/<run>/slots.log`，`status` 把「比最后一次派活新」的条目报成 `N slot event(s) newer than the last dispatch`。唤醒丢了也会在下次 `status` 里露头——但**不要指望它叫醒你**，它只是减少「事后才知道」。
+
 ### 合并闸：`fleet ready`
 
 `watch` 说槽位空了，只说明**回合结束了**，不说明这一单能合。合并前跑：

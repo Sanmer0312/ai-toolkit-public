@@ -24,7 +24,7 @@
 
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
 const EXIT = { OK: 0, FAIL: 1, TIMEOUT: 2, NOSERVER: 3, USAGE: 64 };
@@ -396,6 +396,65 @@ function worktreeChanges(cwd) {
     changed.push(path);
   }
   return { changed, phantom };
+}
+
+// ---------------------------------------------------------------- slot ledger
+
+/** Every terminal watch event is appended here, because a wake can be lost.
+ *  `bg_start` without a matching `bg_wait` exits silently: the watch prints its
+ *  slot into a log nobody is reading, and the dispatcher's turn is already over.
+ *  Measured 2026-12-05: watch started 19:58:54, printed `SLOT_FREE ... BLOCKED`
+ *  at 20:28:47 with nobody listening; both sides then waited 44 minutes.
+ *  The ledger does not fix a lost wake — it makes the loss visible on the next
+ *  `status`, which is all a sleeping process can offer. */
+function slotLogPath(config) {
+  return join(config.stateDir, "slots.log");
+}
+
+function logSlot(config, event, worker, detail) {
+  if (config.dryRun) return;
+  try {
+    mkdirSync(config.stateDir, { recursive: true });
+    appendFileSync(slotLogPath(config), `${new Date().toISOString()}\t${event}\t${worker}\t${detail}\n`, "utf8");
+  } catch {
+    // A ledger that cannot be written must not stop the slot from being reported.
+  }
+}
+
+function recentSlots(config, limit = 20) {
+  const path = slotLogPath(config);
+  if (!existsSync(path)) return [];
+  try {
+    return readFileSync(path, "utf8").split(/\r?\n/).filter(Boolean).slice(-limit)
+      .map((line) => {
+        const [at, event, worker, detail = ""] = line.split("\t");
+        return { at, event, worker, detail };
+      });
+  } catch {
+    return [];
+  }
+}
+
+/** A watch is "armed" when a pi-longrun job owned by THIS session is still
+ *  running `fleet.mjs watch`. Without one the turn can end and the next slot
+ *  fires into the void. `PI_SESSION_ID` is set in the tool shell, so the check
+ *  needs no extra argument. */
+function armedWatch(jobs) {
+  const sessionId = String(process.env.PI_SESSION_ID || "");
+  if (!sessionId) return null;
+  return jobs.find((job) => /fleet\.mjs\s+watch/.test(String(job.command || ""))
+    && String(job.sessionFile || "").includes(sessionId)) || null;
+}
+
+/** Slot events that arrived after the last dispatch to that worker: the wake
+ *  fired and nothing consumed it. */
+function unhandledSlots(registry, slots) {
+  return slots.filter((slot) => {
+    const worker = registry.workers.find((entry) => entry.name === slot.worker);
+    if (!worker) return false;
+    const sentAt = Date.parse(worker.lastSentAt || "");
+    return !Number.isFinite(sentAt) || Date.parse(slot.at) > sentAt;
+  });
 }
 
 /** One worker's merge gate, read entirely from disk so it works with pi-web down.
@@ -770,8 +829,19 @@ async function cmdStatus(config, registry, flags) {
     rows.push(row);
   }
 
+  const slots = recentSlots(config, 40);
+  const unhandled = unhandledSlots(registry, slots);
+  const watch = armedWatch(jobs);
+
   if (flags.json) {
-    console.log(JSON.stringify({ run: config.run, stateDir: config.stateDir, workers: rows, serverNow: Date.now() }, null, 2));
+    console.log(JSON.stringify({
+      run: config.run,
+      stateDir: config.stateDir,
+      workers: rows,
+      watchArmed: watch ? { id: watch.id, startedAt: watch.startedAt } : null,
+      unhandledSlots: unhandled,
+      serverNow: Date.now(),
+    }, null, 2));
     return;
   }
   console.log(`fleet: run=${config.run} (${config.runSource})  ${config.stateDir}`);
@@ -799,6 +869,22 @@ async function cmdStatus(config, registry, flags) {
   if (flags.disk) {
     const total = rows.reduce((sum, r) => sum + (Number.isFinite(r.diskBytes) ? r.diskBytes : 0), 0);
     console.log(`fleet: worktree disk ${humanBytes(total)} across ${rows.length} worker(s)`);
+  }
+
+  // The two lines that answer "is anyone waiting on me": a slot that fires with
+  // no armed watch is lost forever, and a lost slot is invisible without this.
+  if (watch) {
+    const age = Math.round((Date.now() - Number(watch.startedAt || 0)) / 1000);
+    console.log(`fleet: watch armed (${watch.id}, ${age}s) — a free slot will wake this session`);
+  } else if (rows.some((row) => row.state !== "idle" || row.backgroundRunning > 0)) {
+    console.log("fleet: NO WATCH ARMED — end this turn now and a slot that frees will be lost. " +
+      "Start `fleet watch …` and `bg_wait` on it in the same turn, or run it in the foreground.");
+  }
+  if (unhandled.length) {
+    console.log(`fleet: ${unhandled.length} slot event(s) newer than the last dispatch — nobody acted on these:`);
+    for (const slot of unhandled.slice(-3)) {
+      console.log(`  ${slot.at.slice(11, 19)}  ${slot.event} ${slot.worker}  ${slot.detail}`);
+    }
   }
   console.log(`fleet: ${busy}/${rows.length} running   (~STATUS = report predates the last dispatch)`);
 }
@@ -837,6 +923,7 @@ async function cmdWatch(config, registry, flags) {
     const awaitingWorker = states.find((row) => row.state === "awaiting");
     if (awaitingWorker) {
       console.log(`[fleet] SLOT_AWAITING ${awaitingWorker.worker.name} (a pi-web dialog is waiting on you)`);
+      logSlot(config, "SLOT_AWAITING", awaitingWorker.worker.name, "pi-web dialog");
       return EXIT.OK;
     }
 
@@ -881,9 +968,11 @@ async function cmdWatch(config, registry, flags) {
         const more = changes.changed.length > 3 ? ` … (+${changes.changed.length - 3})` : "";
         console.log(`[fleet] SLOT_DIRTY ${reported.worker.name} —${label}; ${changes.changed.length} uncommitted path(s): ${sample}${more}`);
         console.log("[fleet] it stopped writing but did not commit; make it commit — never `git add -A` in its worktree. `fleet ready` will refuse.");
+        logSlot(config, "SLOT_DIRTY", reported.worker.name, `${changes.changed.length} uncommitted${label}`);
         return EXIT.OK;
       }
       console.log(`[fleet] SLOT_FREE ${reported.worker.name} —${label}; read its REPORT.md, then dispatch the next task`);
+      logSlot(config, "SLOT_FREE", reported.worker.name, label.trim());
       return EXIT.OK;
     }
 
@@ -893,6 +982,7 @@ async function cmdWatch(config, registry, flags) {
     if (stalled) {
       console.log(`[fleet] SLOT_IDLE_NO_REPORT ${stalled.worker.name} (idle ${settle}s, REPORT.md is missing or older than the last dispatch)`);
       console.log("[fleet] check its git status and session log before assuming it finished");
+      logSlot(config, "SLOT_IDLE_NO_REPORT", stalled.worker.name, `idle ${settle}s, no fresh report`);
       return EXIT.OK;
     }
 
@@ -909,6 +999,7 @@ async function cmdWatch(config, registry, flags) {
     }
     if (now >= deadline) {
       console.log(`[fleet] TIMEOUT after ${max}s — every worker is still running`);
+      logSlot(config, "TIMEOUT", "-", `${max}s, nobody freed`);
       return EXIT.TIMEOUT;
     }
     await new Promise((done) => setTimeout(done, interval * 1000));
@@ -1113,7 +1204,8 @@ function usage() {
                                                  run after the worker goes idle
   fleet abort <name>                             stop the current turn
   fleet status [--json] [--context]              state + running bg jobs + last STATUS
-                                                 + staleness
+                                                 + staleness + "watch armed" and any
+                                                 slot event nobody acted on
   fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]
                                                  exit when a slot frees or a worker asks;
                                                  SLOT_BUSY_BG keeps waiting while the
