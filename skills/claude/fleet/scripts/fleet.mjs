@@ -430,9 +430,27 @@ function readyRow(config, worker, base, jobs) {
   const report = reportInfo(config, worker.name);
   const status = report.status || "";
   if (!status) add("FAIL", "REPORT.md missing or has no STATUS line");
-  else if (/^VERIFYING/i.test(status)) add("FAIL", `STATUS: ${status} — the worker has not finished verifying`);
+  else if (/^VERIFYING/i.test(status)) {
+    add("FAIL", `STATUS: ${status} — the worker has not finished verifying${report.pending ? ` (PENDING: ${report.pending})` : ""}`);
+  }
   else if (/^BLOCKED/i.test(status)) add("FAIL", `STATUS: ${status} — read QUESTIONS.md before merging`);
   else add("OK", `STATUS: ${status}`);
+
+  // The report names the task it answers. That is exact where mtime was a guess.
+  if (report.forTask && worker.taskId && report.forTask !== worker.taskId) {
+    add("FAIL", `REPORT answers ${report.forTask}, the current dispatch is ${worker.taskId} — this is the previous task's report`);
+  } else if (report.forTask) {
+    add("OK", `FOR: ${report.forTask}`);
+  } else if (worker.taskId) {
+    add("WARN", "REPORT.md has no `FOR:` line (written before task ids) — freshness fell back to mtime");
+  }
+
+  if (/^VERIFYING/i.test(status) && inFlight.length === 0) {
+    add("WARN", `claims VERIFYING but no background job is running${report.pending ? ` (PENDING: ${report.pending})` : ""} — ask before merging`);
+  }
+  if (/^BLOCKED/i.test(status) && questionsFiled(config, worker.name) === 0) {
+    add("FAIL", "STATUS: BLOCKED with an empty QUESTIONS.md — treat as unfinished, not as agreement");
+  }
 
   const headSeconds = Number(gitSafe(["log", "-1", "--format=%ct"], worker.cwd).out.trim());
   if (report.mtimeMs && Number.isFinite(headSeconds) && headSeconds > 0) {
@@ -523,7 +541,7 @@ function ensureWorktree(config, name, flags) {
 /** Build the worker's protocol files. A worker that has no QUESTIONS.md cannot
  *  follow the protocol, and "the dispatcher forgot to create it" is the most
  *  common way a worker writes its report to the wrong place. */
-function scaffoldWorker(config, name, taskFile) {
+function scaffoldWorker(config, name, taskFile, taskId, { busy = false } = {}) {
   const dir = join(config.workersDir, name);
   mkdirSync(dir, { recursive: true });
   for (const file of ["QUESTIONS.md", "ANSWERS.md"]) {
@@ -531,40 +549,77 @@ function scaffoldWorker(config, name, taskFile) {
     if (!existsSync(path)) writeFileSync(path, "", "utf8");
   }
   if (typeof taskFile === "string" && existsSync(taskFile)) {
-    const target = join(dir, "TASK.md");
-    if (resolve(taskFile) !== resolve(target)) {
-      if (existsSync(target)) {
+    const original = readFileSync(taskFile, "utf8");
+    // Re-dispatching the same file must not stack ids: drop any old one first.
+    const body = original.replace(/^TASK-ID:.*\r?\n/m, "").replace(/^\s*\r?\n/, "");
+    const stamped = `TASK-ID: ${taskId || newTaskId(name)}\n\n${body}`;
+    // A worker that is still running must keep its own TASK.md: overwriting it
+    // changes the task identity mid-flight, and it re-reads that file.
+    const target = join(dir, busy ? `TASK.queued-${localStamp()}.md` : "TASK.md");
+    if (busy || resolve(taskFile) !== resolve(join(dir, "TASK.md"))) {
+      if (!busy && existsSync(target)) {
         renameSync(target, join(dir, `TASK.prev-${localStamp()}.md`));
       }
-      writeFileSync(target, readFileSync(taskFile, "utf8"), "utf8");
+      writeFileSync(target, stamped, "utf8");
+      if (busy) {
+        console.log(`fleet: ${name} is mid-task — the new TASK sits in ${basename(target)}; TASK.md was left alone`);
+      }
     }
   }
   return dir;
 }
 
-/** Last `STATUS:` line of a worker's REPORT.md, plus its mtime. A report older
- *  than the last dispatch belongs to the previous task — callers mark it stale. */
+/** What the worker's report says about itself: the STATUS line, the `FOR:` id it
+ *  answers, and the `PENDING:` line it is waiting on. A report that names a
+ *  different FOR than the current dispatch belongs to the previous task — that is
+ *  an exact answer where mtime was only a guess. 56 reports existed before this
+ *  line did, so `FOR:` is optional and falls back to mtime. */
 function reportInfo(config, name) {
   const path = join(config.workersDir, name, "REPORT.md");
-  if (!existsSync(path)) return { path, status: null, mtimeMs: 0 };
+  if (!existsSync(path)) return { path, status: null, mtimeMs: 0, forTask: null, pending: null };
   try {
     const text = readFileSync(path, "utf8");
-    const status = text.split(/\r?\n/)
-      .map((line) => line.trim())
-      .findLast((line) => /^STATUS:\s*\S+/.test(line));
+    const lines = text.split(/\r?\n/).map((line) => line.trim());
+    const status = lines.findLast((line) => /^STATUS:\s*\S+/.test(line));
+    const forTask = lines.find((line) => /^FOR:\s*\S+/.test(line));
+    const pending = lines.findLast((line) => /^PENDING:\s*\S+/.test(line));
     return {
       path,
       status: status ? status.replace(/^STATUS:\s*/, "") : null,
+      forTask: forTask ? forTask.replace(/^FOR:\s*/, "") : null,
+      pending: pending ? pending.replace(/^PENDING:\s*/, "") : null,
       mtimeMs: statSync(path).mtimeMs,
     };
-  } catch {
-    return { path, status: null, mtimeMs: 0 };
+  } catch (error) {
+    return { path, status: null, mtimeMs: 0, forTask: null, pending: null };
   }
 }
 
+/** Task id stamped into TASK.md and echoed by the worker as `FOR: <id>`. */
+function newTaskId(name) {
+  return `${name}@${localStamp()}`;
+}
+
+/** A report answers the current dispatch when its FOR: line matches. Without a
+ *  FOR: line (every report written before 2026-12-05) fall back to mtime — the
+ *  old rule, kept so the change is additive rather than a flag day. */
 function isFresh(worker, report) {
+  if (report.forTask && worker.taskId) return report.forTask === worker.taskId;
   const sentAt = Date.parse(worker.lastSentAt || "");
   return Number.isFinite(sentAt) && report.mtimeMs > sentAt;
+}
+
+/** How many `## Q1` / `## Q2` headings the worker filed. Used to catch the
+ *  documented hole: `STATUS: BLOCKED` with an empty QUESTIONS.md means "stopped",
+ *  not "waiting for your approval". */
+function questionsFiled(config, name) {
+  const path = join(config.workersDir, name, "QUESTIONS.md");
+  if (!existsSync(path)) return 0;
+  try {
+    return (readFileSync(path, "utf8").match(/^#{1,3}\s*Q\d+/gm) || []).length;
+  } catch {
+    return 0;
+  }
 }
 
 function sessionState(running, awaiting, sessionId) {
@@ -611,8 +666,14 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
       // `dispatch` on an already-registered worker means "send this to it".
       // Silently doing nothing here is how a quickstart ends with zero work in flight.
       console.log(`fleet: ${name} already registered (session ${known.sessionId}) — dispatching to it`);
-      if (!config.dryRun) scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined);
-      await cmdSend(config, registry, name, thenPrompt, "prompt");
+      const taskId = newTaskId(name);
+      if (!config.dryRun) {
+        const state = await stateOf(config, known.sessionId);
+        scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined, taskId, {
+          busy: Boolean(state && state.running),
+        });
+      }
+      await cmdSend(config, registry, name, { ...thenPrompt, taskId }, "prompt");
       return known;
     }
     console.log(`fleet: ${name} already registered (session ${known.sessionId}) — use --force for a fresh session`);
@@ -643,11 +704,12 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
     return entry;
   }
   writeRegistry(config, { ...registry, workers });
-  scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined);
+  const taskId = thenPrompt ? newTaskId(name) : null;
+  scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined, taskId);
   console.log(`fleet: ${name} -> session ${sessionId} in ${cwd}`);
 
   if (thenPrompt) {
-    await cmdSend(config, { ...registry, workers }, name, thenPrompt, "prompt");
+    await cmdSend(config, { ...registry, workers }, name, { ...thenPrompt, taskId }, "prompt");
   }
   return entry;
 }
@@ -655,13 +717,21 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
 async function cmdSend(config, registry, name, flags, type = "prompt") {
   const worker = findWorker(registry, name);
   const message = readMessage(flags);
+  // A prompt starts a new task and gets a new id; steer/follow-up keep the one
+  // already in flight, because they answer the same task.
+  let taskId = null;
+  if (type === "prompt") taskId = typeof flags.taskId === "string" ? flags.taskId : newTaskId(name);
   const payload = await api(config, "POST", `/api/agent/${worker.sessionId}`, { type, message });
   if (payload.dryRun) return;
   if (payload.success === false) fail(`${name} rejected the ${type}: ${JSON.stringify(payload).slice(0, 300)}`);
   const state = await stateOf(config, worker.sessionId);
-  console.log(`fleet: ${name} ${type} -> accepted (${stateLabel(state)})`);
-  const workers = registry.workers.map((w) =>
-    w.name === name ? { ...w, lastSentAt: new Date().toISOString(), lastState: stateLabel(state) } : w);
+  console.log(`fleet: ${name} ${type} -> accepted (${stateLabel(state)})${taskId ? ` task=${taskId}` : ""}`);
+  const workers = registry.workers.map((w) => {
+    if (w.name !== name) return w;
+    const updated = { ...w, lastSentAt: new Date().toISOString(), lastState: stateLabel(state) };
+    if (taskId) updated.taskId = taskId;
+    return updated;
+  });
   writeRegistry(config, { ...registry, workers });
   if (typeof flags.file === "string") {
     console.log(`fleet: sent ${relative(config.root, resolve(flags.file)) || flags.file}`);
@@ -856,7 +926,8 @@ function cmdReport(config, registry, name, flags) {
   const lines = readFileSync(path, "utf8").replace(/\r?\n$/, "").split(/\r?\n/);
   const status = lines.map((line) => line.trim()).findLast((line) => /^STATUS:\s*\S+/.test(line));
   const statusText = status ? status.replace(/^STATUS:\s*/, "") : "NO STATUS LINE — treat as NOT ASSESSED";
-  const fresh = worker ? isFresh(worker, reportInfo(config, name)) : false;
+  const report = worker ? reportInfo(config, name) : null;
+  const fresh = report ? isFresh(worker, report) : false;
 
   if (flags["status-only"]) {
     console.log(`${worker ? worker.name : "(path)"}\t${worker && !fresh ? "~" : ""}${statusText}\t${lines.length} lines\t${path}`);
@@ -890,6 +961,15 @@ function cmdReport(config, registry, name, flags) {
     }
     console.log(body.join("\n"));
   }
+  if (report && report.forTask) {
+    const expected = worker ? worker.taskId : null;
+    const mark = expected && report.forTask !== expected
+      ? ` (does not match the current dispatch ${expected} — this is an earlier task's report)` : "";
+    console.log(`--- FOR: ${report.forTask}${mark}`);
+  } else if (worker && worker.taskId) {
+    console.log(`--- FOR: (none — written before task ids; current dispatch is ${worker.taskId})`);
+  }
+  if (report && report.pending) console.log(`--- PENDING: ${report.pending}`);
   console.log(`--- ${worker && !fresh ? "~stale: report predates the last dispatch — " : ""}STATUS: ${statusText}`);
 }
 

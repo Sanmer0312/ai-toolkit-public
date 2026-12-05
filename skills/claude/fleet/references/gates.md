@@ -82,7 +82,7 @@ N/A           这个项目不存在这一类（写明依据）
 [ ] 改动只在 TASK 允许的路径内（git diff --name-only 核）
 [ ] 没有 push、没有 merge 别人的分支、没有 git rm 已提交文件
 [ ] 合并后全量跑过，退出码与统计行贴出来
-[ ] `fleet ready <name>` 退出码 0（无 running 后台任务 / 树干净 / 有提交 / `STATUS: DONE`）
+[ ] `fleet ready <name>` 退出码 0（无 running 后台任务 / 树干净 / 有提交 / `STATUS: DONE` / `FOR:` 对得上当前单）
 [ ] 没有在工人的 worktree 里 `add` / `commit` / `merge`（脏树是"还在写"，不是"忘了提"）
 [ ] 还在收工的 worktree 都把 main 反向合回去了（或已确认它们下一单会先 merge）
 [ ] 这次合并带来的"待登记"（共享文件、GDD 回写、索引同步）记在台账里，没有丢

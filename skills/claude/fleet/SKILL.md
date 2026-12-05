@@ -15,9 +15,9 @@ description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行�
 
 所以：**要隔离上下文，就开新会话；不要用子代理去假装开新会话。**
 
-> **在 Claude Code 里**：路由与脚本完全相同；只有「五分钟起步」第 4 步的 `bg_start`/`bg_wait` 换成 Claude Code 自己的后台 Bash 与其完成通知。
-
 上下文隔离的收益是真的：每个工人只看自己那一份 TASK 和它读的文件，压缩发生在它自己身上，不会污染调度。调度一天的压缩次数取决于它读了多少份报告，不取决于工人干了多少活。
+
+> **在 Claude Code 里**：路由与脚本完全相同；只有「五分钟起步」第 4 步的 `bg_start`/`bg_wait` 换成 Claude Code 自己的后台 Bash 与其完成通知。
 
 ## 三个角色
 
@@ -37,9 +37,10 @@ description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行�
 └── w08-debug-scenes/          # 一个调度会话一个 run 目录
     ├── fleet.json             # 名字 → 会话 id；机器本地，不入库
     └── ds-sync/               # 一个工人一个目录
-        ├── TASK.md            # 调度写，工人只读（最新一单）
+        ├── TASK.md            # 调度写，工人只读（最新一单；首行 TASK-ID: <name>@<stamp>）
         ├── TASK.prev-<stamp>.md
-        ├── REPORT.md          # 工人写，末行 STATUS: DONE | BLOCKED
+        ├── TASK.queued-<stamp>.md   # 工人还在跑时派的新单，不抢 TASK.md
+        ├── REPORT.md          # 工人写；首行 FOR: <TASK-ID>，末行 STATUS: DONE | BLOCKED | VERIFYING
         ├── QUESTIONS.md       # 工人追加
         └── ANSWERS.md         # 调度追加
 ```
@@ -153,6 +154,16 @@ node $S ready            # 全部登记过的工人（合并队列）
 
 判定全部从磁盘读（`~/.pi/agent/longrun/jobs/*.json` + `git` + `REPORT.md`），pi-web 挂了也能跑。
 `SLOT_BUSY_BG` 不会退出，会一直等到那个后台任务结束——所以「跑完闸再收工」的工人不会被当成空槽位。
+
+### 回执的信封：`TASK-ID` → `FOR:`
+
+一单一号。`dispatch` 在 TASK.md 第一行写 `TASK-ID: <name>@<stamp>`，同时记进 `fleet.json`；工人在 REPORT 首行回声 `FOR: <id>`。
+调度则用它是**确切的**判断（报告属于哪一单），不再靠「报告比派活新」这个推断——报告可以被重写，重写后 mtime 就骗人了。
+
+- 对不上 → `status` 标 `~`、`ready` 直接判 FAIL（“这是上一单的报告”）。
+- 没有 `FOR:`（2026-12-05 之前写的 56 份报告）→ 回退到看 mtime，不打破存量。
+- 工人还在跑时又派一单 → 新 TASK 落到 `TASK.queued-<stamp>.md`，**不抢**它手上的 TASK.md（抢了就是任务身份中途换掉）。
+- 跑闸时报告写 `STATUS: VERIFYING` + `PENDING: <在等什么>`；`ready` 会检查「声称在验证、但实际没有任何后台任务在跑」这种对不上的情况。
 
 **一次实测（2026-12-05，Godot 仓）**：工人 15:54:42 在 `bg_wait` 上结束回合（自己的 1814 例单元全量跑到 15:59:45），
 调度 15:56:12 读到 `idle` + 新报告，进它的树 `git add -A && git commit` 并合并；

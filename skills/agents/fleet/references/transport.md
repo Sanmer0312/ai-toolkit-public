@@ -47,7 +47,7 @@ sessionFile          会话文件绝对路径
 | `fleet status [--json] [--context]` | `GET /api/agent/running` + 登记表 + 各 `REPORT.md` | `running` / `awaiting` / `idle`，最后一版 STATUS，`~` 表示比派活旧 |
 | `fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]` | 同上，轮询 | 有槽位就退出并打印 `SLOT_FREE` / `SLOT_DIRTY` / `SLOT_IDLE_NO_REPORT` / `SLOT_AWAITING`；`SLOT_BUSY_BG` 不退出，继续等 |
 | `fleet ready [<name>] [--base main] [--json]` | 纯磁盘：`~/.pi/agent/longrun/jobs/*.json` + `git status` + `git rev-list` + `REPORT.md` | 合并闸。四条全过才 `READY`；否则退出码 1 并逐条打印原因。不需要 pi-web 在线 |
-| `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + STATUS；见下 |
+| `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + `FOR:` / `PENDING:` + STATUS；`FOR:` 与当前单不符会直接标出 |
 | `fleet report --path <file>` | 读任意文件 | 不需要登记，用来读旧台账或写在别处的报告 |
 | `fleet list` / `fleet forget <name>` | 登记表 | `forget` 只删登记，不删会话、不删目录、不删 worktree |
 | `fleet gc [--base main] [--keep a,b] [--apply] [--offline]` | `git worktree list` + `git merge-base` + `git status` + 各 run 的 `fleet.json`；`--offline` 跳过 running 查询 | 默认只读。`--apply` 删除 merged + clean + 非 running 的树并从登记表摘除；指向主仓的观察者标 `root`，不动 |
@@ -72,9 +72,13 @@ sessionFile          会话文件绝对路径
 
 ```
 .fleet/RUN                    # 可选，`fleet init` 写
-.fleet/<run>/fleet.json       # 名字 → sessionId、cwd、branch、lastSentAt、lastState
+.fleet/<run>/fleet.json       # 名字 → sessionId、cwd、branch、lastSentAt、lastState、taskId
 .fleet/<run>/<name>/          # TASK.md / REPORT.md / QUESTIONS.md / ANSWERS.md
 ```
+
+`taskId` 是当前这一单的编号（`<name>@<YYYYMMDD-HHMMSS>`）：`dispatch`/`send --prompt` 换新，`steer`/`follow-up` 不动。
+TASK.md 首行写 `TASK-ID: <id>`；REPORT.md 首行回声 `FOR: <id>`。工人还在跑时再派一单，新 TASK 落到 `TASK.queued-<stamp>.md`，TASK.md 不动。
+REPORT 的 `PENDING:` 行（VERIFYING 时）说明它在等什么。
 
 `run` 的解析顺序：`--run` → `$FLEET_RUN` → `.fleet/RUN` → `PI_SESSION_ID` 前 8 位 → `default`。`--state-dir` 直接指定整个目录，优先于以上全部。
 
@@ -90,7 +94,9 @@ sessionFile          会话文件绝对路径
 |---|---|
 | 从没派过活（`lastSentAt` 为空） | 不是槽位 |
 | 空闲，但有 `status: "running"` 的 longrun 任务属于这个会话 | `SLOT_BUSY_BG`，**不退出**。`bg_start` + `bg_wait` 会主动结束回合，`idle` 在这里不代表做完了 |
-| `REPORT.md` 的 mtime 晚于 `lastSentAt`，且树是干净的 | 槽位，立刻退出（`SLOT_FREE`，带 STATUS） |
+| `REPORT.md` 的 `FOR:` 等于当前 `taskId` | 槽位，立刻退出（`SLOT_FREE`，带 STATUS） |
+| `FOR:` 缺失（旧报告）时回退到：mtime 晚于 `lastSentAt` | 同上 |
+| `FOR:` 不等于当前 `taskId` | 不是槽位——那是上一单的报告，等新报告 |
 | 同上，但工作树有未提交改动 | `SLOT_DIRTY`——它会退，但含义是"去让它提交"，不是"可以合了" |
 | 空闲持续 ≥ `--settle` 秒且没有新报告 | 槽位，但标 `SLOT_IDLE_NO_REPORT`——可能是崩了，先查 `git status` |
 | `awaitingInputSessionIds` 命中 | `SLOT_AWAITING`，有人在等 UI 弹窗 |
