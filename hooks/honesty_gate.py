@@ -40,7 +40,9 @@ VERIFY_CLAIM = re.compile(r"已核实|已确认|已核对|已看过原文|已对
 WRITE_CLAIM = re.compile(r"已写入|已修改|已更新|已改到|已写入文件", re.I)
 TODAY_CLAIM = re.compile(r"今天|今日|刚刚|刚才|现在|当天的日期", re.I)
 
-TEST_CMD = r"pytest|unittest|npm test|bun test|go test|registry\.sh|artifact-check|smoke|md-section|validate|review-receipts|yamllint|markdownlint"
+# `tools/gate.sh` 是项目自建的合并闸：只认“用 bash/sh 跑它”，不认 `sed/grep … gate.sh`
+# 这类阅读动作（2026-12-06 误拦：会话跑了 gate，闸门却判无校验命令）。
+TEST_CMD = r"pytest|unittest|npm test|bun test|go test|registry\.sh|artifact-check|smoke|md-section|validate|review-receipts|yamllint|markdownlint|\b(?:bash|sh|zsh)\s+(?:-\S+\s+)*(?:[^\s;&|]*/)?tools/gate\.sh\b"
 TEST_OK = r"\bpassed\b|\bok\b|全部通过|0 error|0 errors|0 条|error 数 0|全 0|✓"
 WRITE_TOOL_PATH = re.compile(r"[A-Za-z0-9_./\\-]+\.(?:md|yaml|yml|json|py|gd|cs|sh|ts|toml|txt)")
 
