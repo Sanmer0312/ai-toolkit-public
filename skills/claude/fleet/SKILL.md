@@ -1,6 +1,6 @@
 ---
 name: fleet
-description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行任务：一个 run 一个目录、一个工人一棵 worktree（多单复用）、一份派工单，调度只负责派活、合并、跑闸。当任务量大到单会话上下文撑不住、需要 2–5 个并行工人、需要断点续跑、或者要判断「这件事该自己做还是该派出去」时使用。触发词：并行、多会话、派活、调度、工人、上下文撑爆、批量任务、fleet、开三个会话、断电续跑。
+description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行任务：一个 run 一个目录、一个工人一棵 worktree（多单复用）、一份派工单，调度只负责派活、合并、跑闸。开工前先用计划判形状：任务块 ≥3、彼此只有单向依赖、改动路径互斥时就该拆（前一段是基座则留给自己）；运行中出现上下文撑不住、需要 2–5 个并行工人、需要断点续跑时也要拆。触发词：并行、多会话、派活、调度、工人、上下文撑爆、批量任务、fleet、开三个会话、断电续跑、计划分波、W2/W3/W4、先把基座做完再拆。
 ---
 
 # fleet —— 调度会话 + 顶级工作会话
@@ -18,6 +18,28 @@ description: 用一个调度会话加若干顶级 pi-web 会话跑大批并行�
 上下文隔离的收益是真的：每个工人只看自己那一份 TASK 和它读的文件，压缩发生在它自己身上，不会污染调度。调度一天的压缩次数取决于它读了多少份报告，不取决于工人干了多少活。
 
 > **在 Claude Code 里**：路由与脚本完全相同；只有「五分钟起步」第 4 步的 `bg_start`/`bg_wait` 换成 Claude Code 自己的后台 Bash 与其完成通知。
+> `fleet submit` 的唤醒目标是 `fleet.json.dispatcher.sessionId`，只有调度本身是 pi-web 会话时才存在；Claude Code 调度请继续用它的后台 Bash 完成通知，工人侧的文字协议相同。
+
+## 开工前先判形状，别等上下文撑爆
+
+description 里的「上下文撑不住 / 需要并行 / 需要断点续跑」全是**运行中**才看得见的信号。等它们出现，任务往往已经做完一半——实测一次 UI 重构：基座波次 47 分钟就提交了，全程零压缩，`fleet` 一次没被提起。这时再拆只剩负收益。
+
+真正的判断要在**开工前、用计划文档**做。三条判据，缺一条就不是这个形状：
+
+| 判据 | 怎么算 | 反例 |
+|---|---|---|
+| 任务块 ≥3 | 计划里能数出 ≥3 个可独立交付的块（W / 阶段 / 模块） | 只有一个块，只是它很大 |
+| 依赖只有单向 | A→B→C，无回环；后一块不重新定义前一块的接口 | A 定契约、B 改契约、C 再改回来 |
+| 路径互斥 | 两块改的文件集合不相交；共享文件有唯一写入者 | 三块都要加 `i18n` 键、都要改同一份测试 |
+
+**第一个块如果是所有块的基座**（定主题、定契约、定组件），它不拆——自己把它做完再拆。基线一变，三棵 worktree 都在旧契约上改，冲突只是时间问题。
+
+两条硬提醒：
+
+- **派工单不要替人做决定。** `OWNERSHIP.md` 写死「本波单工人（同一会话）」之后，后面几波没人会再问要不要拆。写成条件句：「本波单工人（判据：基座，后波都依赖它）；W2–W4 路径互斥，按 `fleet` 拆」。
+- **共享热点先定写入权再派活。** 文案表（`i18n`）、测试目录外的公共 harness、公共场景文件是典型热点。定法：一份文件一个写入者，其余人写「待登记」进 `REPORT.md`，由调度合并后统一改（见 `references/dispatch.md` 的边界段）。
+
+一次实际漏判（2026-12-06，一个 Godot 项目的 UI 重构）：PLAN 有 W1–W4，W1 是基座、W2–W4 路径互斥，**三条全中**；但派工单开头写了「本波单工人」，W1 做完后没人回头问。教训不是「拆得不够早」，是「判据只写在运行中、决策写死在模板里」。
 
 ## 三个角色
 
@@ -147,11 +169,29 @@ node $S report w01 --status-only          # 一行：状态 + 行数 + 路径
 
 两边都没错：工人写 `BLOCKED` 等在 `QUESTIONS.md` 里；调度以为自己在等工人。丢的不是信号，是**等待本身没挂上**。
 
-三条对策，按可靠性排序：
+四条对策，按可靠性排序：
 
 1. **无事可做时用前台 `watch`**（不加 `bg_start`）。整个回合就耗在等上，`--max` 封顶，**结构上丢不了**。只有在等的同时还有别的活时才用 `bg_start`，并且`bg_wait` 必须在同一回合。
 2. **`fleet status` 开头就告诉你有没有人在听**：`watch armed (id, 65s)` 或 `NO WATCH ARMED — end this turn now and a slot that frees will be lost`。结束回合前跑一次，比回忆可靠。
 3. **槽位落盘**：每次 `watch` 退出都把事件追加到 `.fleet/<run>/slots.log`，`status` 把「比最后一次派活新」的条目报成 `N slot event(s) newer than the last dispatch`。唤醒丢了也会在下次 `status` 里露头——但**不要指望它叫醒你**，它只是减少「事后才知道」。
+4. **回执自己叫醒调度**：让工人写完 `REPORT.md` 后跑 `fleet submit`（下节）。它直接 `POST` 调度会话一条 prompt，不依赖任何一侧的进程还在。
+
+### 回执的最后一公里：`fleet submit`
+
+`watch` 的唤醒挂在**调度自己的进程**上；进程一丢，槽位就没人接。工人写报告这件事本身可以顺手叫醒调度：
+
+```bash
+node ~/.agents/skills/fleet/scripts/fleet.mjs submit --report <绝对路径>/.fleet/<run>/<name>/REPORT.md
+```
+
+- `--report` 的路径同时决定 run 目录、工人名和登记表。**不要**在 worktree 里写成相对路径或指向 worktree 里的 `.fleet` 快照；脚本发现登记表里没有 `dispatcher` 会拒绝并提示。
+- `submit` 读报告 → 校验 `FOR:` / `STATUS:` → `POST /api/agent/<fleet.json.dispatcher.sessionId>` 发一条 prompt。**这就是 `fleet send` 用的同一条路由**，不经过 mailbox / 完成通知，也不依赖本机的跨会话通知补丁。
+- 同一份报告（当前 `taskId` + `FOR` + `STATUS` + 内容 sha）只叫一次（`--force` 重发）；`STATUS: VERIFYING` 默认不叫醒（跑完再 submit），`--wake-any` 强制。
+- 报告已写好、只差叫醒：`fleet wake --report <同一路径>`（叫过一次就加 `--force`）。报告还没落盘：`submit --report <路径> --from <草稿>` 原子写入再叫醒。
+- 叫醒失败（pi-web 不可达）时报告仍在盘上，`submit` 退出 1 并打印 `WAKE FAILED`；重跑 `wake` 即可，不会回滚报告。
+- `fleet dispatch` 会在每份 TASK 末尾自动追加这一行（幂等）。**工人写完报告就结束回合、不跑 `submit`，调度只能靠 `watch` 的进程唤醒——那正是丢信号的地方。**
+
+每次结果追加到 `.fleet/<run>/wakes.log`（`sent` / `failed` / `deferred` / `self`）；`fleet status` 顶部的 `dispatcher=...` 告诉你叫醒会发到哪个会话。
 
 ### 它现在是闸，不是纪律
 
@@ -173,6 +213,7 @@ node $S report w01 --status-only          # 一行：状态 + 行数 + 路径
 
 本质上这是把「等」从**进程控制流**（`bg_wait` 注册在活着的会话里）换成**磁盘状态 + 游标**（`lastSentAt` / `ackedAt`）——
 Temporal 的 signal、Inngest 的 `step.waitForEvent`、A2A 的 `input-required` 都是同一个形状：状态持久化，唤醒只是优化。
+`fleet submit` 补上了「唤醒」这一半：它把回执当成显式 signal（`POST` 调度会话），所以即使两边都没在等，也能拉起一轮。
 
 ### 合并闸：`fleet ready`
 
@@ -278,6 +319,7 @@ node $S status --disk           # 当前工人的树各占多少
 |---|---|---|
 | 工人空闲 | `status` 显示 `idle` | 正常。`send` 下一条，它会冷启动并从会话文件恢复 |
 | 报告是上一单的 | `status` 里 STATUS 前面带 `~` | 正常：它比最后一次派活旧。等新报告，别拿旧 STATUS 验收 |
+| 报告写好了但调度没醒 | `slots.log` 有该工人的 `SLOT_FREE`，且 `REPORT.md` 比 `ackedAt` 新 | 跑 `fleet wake --report <路径> --force`；下一单让工人用 `submit` |
 | 机器重启 / pi-web 重启 | 侧栏里会话还在，`status` 显示 idle | 直接 `send`；不需要任何 resume 技巧，`POST /api/agent/[id]` 会从会话文件重开会话 |
 | 工人卡住 | `pending` 不降、`isPromptRunning` 一直 true 且日志无新行 | `fleet abort <name>`，再 `send` 一句"停下手上的事，说明你卡在哪" |
 | 工人问了一半就消失 | `REPORT.md` 有 `STATUS: BLOCKED` 但 `QUESTIONS.md` 为空 | 按"未完成"处理，不要按"他默认我会同意"处理 |

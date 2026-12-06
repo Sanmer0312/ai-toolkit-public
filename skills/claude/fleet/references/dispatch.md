@@ -32,31 +32,43 @@
 - ❌ 「战斗手感流畅」——不可数
 - ❌ 「测试通过」——通过什么、玩家看到什么
 
-## 返回段必须写死三件事
+## 返回段必须写死四件事
 
 ```
 写入路径（绝对路径）：<repo>\.fleet\<run>\<name>\REPORT.md
 首行：FOR: <TASK-ID>（照抄 TASK.md 第一行的 TASK-ID，这是回执的信封）
 末尾：STATUS: DONE | BLOCKED | VERIFYING
+最后一条命令：node ~/.agents/skills/fleet/scripts/fleet.mjs submit --report "<同一个绝对路径>"
 回复：≤15 行（做了什么 / 验了什么 / 留了什么缺口）
 ```
 
 `FOR:` 不是仪式：调度靠它把回执和某一单对起来。没有它，调度只能猜「报告比派活新」——而报告可以被重写。
 `dispatch` 占了一单就给这单一个 id，写进 TASK.md 第一行；旧报告没有 `FOR:` 时，调度回退到看 mtime。
 
+**写完报告不等于调度知道了。** 调度可能正停在 `bg_wait` 上，而那条唤醒可能丢；`submit` 用 `POST /api/agent/<dispatcher>` 直接拉起调度会话（与 `fleet send` 同一条路由），不依赖任何插件补丁。它校验 `FOR:` / `STATUS:`，同一份报告只叫一次；`VERIFYING` 默认不叫，跑完改成 DONE 再跑一次。`fleet dispatch` 会自动把这一行追加到 TASK 末尾，手写 TASK 时也要写。
+如果先写到草稿再发布：`fleet submit --report <目标> --from <草稿>`（原子写入）。
+
 **跑闸时加一行 `PENDING:`**，写清你在等什么（job id / 命令 / 等调度答复）。`STATUS: VERIFYING` 说的是「还没完」，`PENDING:` 说的是「在等什么」。
-```
 
 **路径写绝对路径。** 工人 cwd 是自己的 worktree，那里也有一份 `.fleet/`——但它是建树那一刻的快照。写成相对路径，工人会读到上一轮的旧 TASK，或把 REPORT 写进一个不会被读的地方（实测：worktree 里有 36 个上一轮的文件、23 个旧工人目录）。
 
-## 边界段必须写死三件事
+## 边界段必须写死四件事
 
 ```
 允许改的路径：<显式列表，或 glob>
 共享文件（只由调度改）：project.godot、<scenes>、<autoload 注册处>、docs/**、design/**
+热点文件（唯一写入者）：<i18n 表 / 公共 harness / 场景文件> → 归 <哪个工人或收口波>
 不许：push / merge / rebase 别人的分支 / git rm 已提交文件 / 新建 ADR
 构建产物：写到 <临时目录>/build，不写 worktree 的 build/
 ```
+
+**热点文件是并行最容易漏的一条。** 路径看着互斥，但三块都要往同一份文案表加键、都要改同一份测试 harness——这类冲突不在「允许改」列表里暴露，只在合并时出现。定法：
+
+- **一份文件一个写入者。** 其余人只写「待登记」进 `REPORT.md`，由调度合并后统一改。
+- **按前缀分段**是文案表最常见的例外：`ui.hud.*` / `ui.panel.technique.*` / `ui.panel.inventory.*` / `ui.menu.*` 各归自己那波，互不挪动别人的段；收口波只做去重与排序。段名要在 TASK 里写死，不靠工人猜。
+- **测试 harness / shim 由定契约的那一波写死。** 后面的波只加自己的测试文件；shim 有缺陷写「待登记」，不许在别人的调用方链路上补。
+
+工人数也写在边界段：`工人数：<N>；判据见 SKILL.md「开工前先判形状」`。不写，读者会以为非单工人不可。
 
 构建产物那一条不是洁癖：`build/` 被 gitignore 不代表它不存在。地图类产物一棵树能干到 120–240 MB，合并时不会被带走，只有 `fleet gc` 删树才回收。
 
@@ -84,6 +96,7 @@
 2. 再跑闸（前台，或 bg_start + bg_wait 在同一回合）
 3. 补 REPORT.md
 4. 再提交一次
+5. 跑 `fleet submit --report <绝对路径>`——这是唯一会让调度醒来的动作
 ```
 
 `bg_start` 之后**不接 `bg_wait` 就结束回合**＝这一轮没做：唤醒不会来。三种合法收尾——前台跑完 / `timeout` 掐掉并写清卡在哪 / 分回合但先提交、先写 `STATUS: VERIFYING`。
@@ -142,6 +155,7 @@
 REPORT.md（绝对路径）：AC 覆盖表（每条写"怎么验的"）、自决表、待登记、证据路径。
 末行 STATUS: DONE（已提交 + 树干净 + 无后台任务）、STATUS: VERIFYING（闸/全量还在跑，配一行 `PENDING:`）或 STATUS: BLOCKED。
 首行 `FOR: <TASK-ID>` 照抄 TASK.md 第一行。
+最后一条命令：`node ~/.agents/skills/fleet/scripts/fleet.mjs submit --report "<同一个绝对路径>"`。
 最后一条回复不超过 15 行：做了什么 / 验了什么 / 留了什么缺口。
 ```
 

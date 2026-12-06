@@ -14,6 +14,8 @@
 
 `POST /api/agent/[id]` 对**没在跑**的会话会先从会话文件重开再发命令——这就是"断电后直接 `send` 就能续"的依据，不需要任何 resume 参数；会话文件不存在时返回 404。
 
+`fleet submit` / `fleet wake` 也用这条路由，收件人从 `fleet.json` 的 `dispatcher.sessionId` 读，body 就是一条普通 `prompt`。它不是后台任务完成通知，不经过 mailbox 补丁；调度会话在不在等、有没有 armed watch 都不影响它拉起一轮。
+
 `get_state` 返回里与本技能相关的字段：
 
 ```
@@ -39,7 +41,7 @@ sessionFile          会话文件绝对路径
 | `fleet new <name> --cwd <path>` | `POST /api/agent/new {type:"ensure_session"}` | 打印 session id；不产生模型调用 |
 | `fleet new <name> --worktree <branch> [--base <ref>]` | 先 `git worktree add`，再 ensure_session | 工作树路径与分支 |
 | `fleet new <name> … --force` | 同 worktree、新会话 | 上一轮的会话留在侧栏，登记表换到新 id |
-| `fleet dispatch <name> … --file TASK.md` | 未登记：new + prompt；**已登记：直接 prompt** | `accepted (running=… pending=… ctx=…)`；`--file` 会被复制成 `<worker>/TASK.md` |
+| `fleet dispatch <name> … --file TASK.md` | 未登记：new + prompt；**已登记：直接 prompt** | `accepted (running=… pending=… ctx=…)`；`--file` 会被复制成 `<worker>/TASK.md`（带 TASK-ID / 回执 footer 的副本），**这个副本就是发给工人的 prompt** |
 | `fleet send <name> --file\|--message` | `POST … {type:"prompt"}` | 同上；忙时 `pending` 会涨 |
 | `fleet steer <name> --file\|--message` | `{type:"steer"}` | 当前工具跑完后、下次模型调用前送到 |
 | `fleet follow-up <name>` | `{type:"follow_up"}` | 没有工具调用、没有 steer 时才送 |
@@ -50,6 +52,8 @@ sessionFile          会话文件绝对路径
 | `fleet ack <name>` | 写 `ackedAt` | 读完/合完一份报告后的结束动作；没有它 `fleet gate` 会一直拦 |
 | `fleet gate [--run <run>] [--json] [--verbose]` | 纯磁盘：registry + `REPORT.md` + longrun jobs | 退出码 1 = 有事等你（`fleet_gate` Stop hook 就靠这个拦回合）。两条判据：未读报告、in flight 但无 armed watch |
 | `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + `FOR:` / `PENDING:` + STATUS；`FOR:` 与当前单不符会直接标出 |
+| `fleet submit [<name>] --report <abs REPORT.md> [--from <draft>] [--no-wake]` | 读/写 `REPORT.md` + `POST /api/agent/<dispatcher>` | 校验 `FOR:` / `STATUS:`；同一 `taskId`+`FOR`+`STATUS`+内容只叫一次；`VERIFYING` 默认不叫（`--wake-any`）；退出 1 = 报告在盘上但没叫醒 |
+| `fleet wake [<name>] [--report <abs REPORT.md>] [--force]` | 同上，不写报告 | 报告已写好、只差叫醒时用；`--force` 重发同一份 |
 | `fleet report --path <file>` | 读任意文件 | 不需要登记，用来读旧台账或写在别处的报告 |
 | `fleet list` / `fleet forget <name>` | 登记表 | `forget` 只删登记，不删会话、不删目录、不删 worktree |
 | `fleet gc [--base main] [--keep a,b] [--apply] [--offline]` | `git worktree list` + `git merge-base` + `git status` + 各 run 的 `fleet.json`；`--offline` 跳过 running 查询 | 默认只读。`--apply` 删除 merged + clean + 非 running 的树并从登记表摘除；指向主仓的观察者标 `root`，不动 |
@@ -77,6 +81,7 @@ sessionFile          会话文件绝对路径
 .fleet/<run>/fleet.json       # dispatcher{sessionId,sessionFile} + 名字 → sessionId、cwd、branch、lastSentAt、lastState、taskId、ackedAt
 .fleet/<run>/<name>/          # TASK.md / REPORT.md / QUESTIONS.md / ANSWERS.md
 .fleet/<run>/slots.log        # 每次 watch 退出追加一行：时刻 / 事件 / 工人 / 摘要
+.fleet/<run>/wakes.log        # 每次 submit/wake 追加一行：时刻 / 工人 / key / STATUS / dispatcher / sent|failed|deferred|self
 ```
 
 `taskId` 是当前这一单的编号（`<name>@<YYYYMMDD-HHMMSS>`）：`dispatch`/`send --prompt` 换新，`steer`/`follow-up` 不动。
@@ -109,6 +114,8 @@ REPORT 的 `PENDING:` 行（VERIFYING 时）说明它在等什么。
 
 `--only a,b` 限定本次关注的工人；`--max` 到期退出码 2。
 
+**叫醒是另一条路：** 工人写完 REPORT 跑 `fleet submit --report <绝对路径>`，它把回执落盘后直接 `POST` 调度会话一条 prompt（与 `send` 同一条路由）。`--report` 的路径同时决定 run 目录与工人名，所以 worker 不需要 `--state-dir`，也不会误写进 worktree 的 `.fleet` 快照。同一份报告只叫一次（key = `taskId`+`FOR`+`STATUS`+内容 sha）；`VERIFYING` 默认延后到 DONE/BLOCKED，`--wake-any` 强制。叫醒失败时报告仍在盘上，退出 1，重跑 `fleet wake --report <路径>` 即可。
+
 **槽位会丢。** `bg_start` 与 `bg_wait` 不在同一回合时，`watch` 照样会在槽位到达时退出并打印，但没人接住——进程已结束，唤醒无处可去。
 所以每次 `watch` 退出都会往 `slots.log` 追一行；`fleet status` 把「时刻晚于该工人最后一次派活」的条目列为未处理：
 
@@ -137,6 +144,8 @@ pi -p --session-id w01 --no-context-files "<TASK 内容>"
 ```
 
 判定用哪条：**要并发跑引擎、要看进度、要中途纠偏 → pi-web；一次性、无人值守、机器要腾出来 → pi -p。** 两条不要混着用同一个 run 目录。
+
+`submit` / `wake` 需要 pi-web：服务器不可达时报告仍然落盘/保留，命令退出 1；等服务器回来重跑 `fleet wake --report <路径>` 即可。
 
 ## 变更检测
 

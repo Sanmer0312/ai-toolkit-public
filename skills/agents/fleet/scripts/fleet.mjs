@@ -23,8 +23,9 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statfsSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
 const EXIT = { OK: 0, FAIL: 1, TIMEOUT: 2, NOSERVER: 3, USAGE: 64 };
@@ -35,7 +36,7 @@ const RESERVED = new Set(["fleet.json", "RUN", ".gitignore"]);
 
 const COMMANDS = new Set([
   "init", "run", "new", "send", "steer", "follow-up", "abort", "dispatch",
-  "status", "watch", "ready", "gate", "ack", "report", "list", "forget", "gc", "help",
+  "status", "watch", "ready", "gate", "ack", "report", "submit", "wake", "list", "forget", "gc", "help",
 ]);
 
 function parseArgv(argv) {
@@ -152,7 +153,9 @@ function readRegistry(config) {
   if (!existsSync(config.registryPath)) return { workers: [] };
   try {
     const parsed = JSON.parse(readFileSync(config.registryPath, "utf8"));
-    return { workers: Array.isArray(parsed.workers) ? parsed.workers : [] };
+    // Keep dispatcher/other top-level fields: the wake target lives there, and
+    // dropping it on read used to make the field write-only.
+    return { ...parsed, workers: Array.isArray(parsed.workers) ? parsed.workers : [] };
   } catch (error) {
     fail(`registry at ${config.registryPath} is unreadable: ${error.message}`);
   }
@@ -202,7 +205,17 @@ function authHeaders(config) {
   return { authorization: `Basic ${token}` };
 }
 
-async function api(config, method, path, body) {
+/** API failures have to be catchable: `submit` writes the report before it wakes
+ *  anyone, and a dead pi-web must not turn that write into a crash. `api` keeps
+ *  the old fail-fast contract for every other command; `apiRequest` throws. */
+class ApiError extends Error {
+  constructor(message, code = EXIT.FAIL) {
+    super(message);
+    this.code = code;
+  }
+}
+
+async function apiRequest(config, method, path, body) {
   const url = `${config.url}${path}`;
   if (config.dryRun) {
     console.log(`[dry-run] ${method} ${url}`);
@@ -219,7 +232,7 @@ async function api(config, method, path, body) {
     if (body !== undefined) request.body = JSON.stringify(body);
     response = await fetch(url, request);
   } catch (error) {
-    fail(
+    throw new ApiError(
       `cannot reach pi-web at ${config.url} (${error.message}).\n` +
       '  Is the server running? Try "pi-web status"; start it with pi-web or npx @agegr/pi-web@latest.',
       EXIT.NOSERVER,
@@ -229,12 +242,20 @@ async function api(config, method, path, body) {
   let payload;
   try { payload = text ? JSON.parse(text) : {}; } catch { payload = { raw: text }; }
   if (response.status === 401) {
-    fail(`401 from ${url}. Set PI_WEB_PASSWORD (or --password) to the server's password.`, EXIT.NOSERVER);
+    throw new ApiError(`401 from ${url}. Set PI_WEB_PASSWORD (or --password) to the server's password.`, EXIT.NOSERVER);
   }
   if (!response.ok) {
-    fail(`${method} ${url} -> ${response.status}: ${payload.error || text.slice(0, 300)}`);
+    throw new ApiError(`${method} ${url} -> ${response.status}: ${payload.error || text.slice(0, 300)}`);
   }
   return payload;
+}
+
+async function api(config, method, path, body) {
+  try {
+    return await apiRequest(config, method, path, body);
+  } catch (error) {
+    fail(error.message, error.code ?? EXIT.FAIL);
+  }
 }
 
 async function runningSet(config) {
@@ -607,6 +628,25 @@ function ensureWorktree(config, name, flags) {
   return { path, branch };
 }
 
+/** Every TASK ends with the one command that turns a written report into a
+ *  wake. The dispatcher may forget it; the worker may not have seen the skill.
+ *  Appending it here makes the protocol independent of both. */
+function receiptFooter(config, name) {
+  const report = join(config.workersDir, name, "REPORT.md");
+  return [
+    "",
+    "## 回执（fleet 自动追加）",
+    "",
+    "写完 REPORT.md 后，最后一条命令运行：",
+    "",
+    "```bash",
+    `node ~/.agents/skills/fleet/scripts/fleet.mjs submit --report "${report}"`,
+    "```",
+    "",
+    "它会把报告登记给调度并直接唤醒调度会话（走 pi-web 的 prompt 路由），不依赖后台任务的完成通知。",
+  ].join("\n");
+}
+
 /** Build the worker's protocol files. A worker that has no QUESTIONS.md cannot
  *  follow the protocol, and "the dispatcher forgot to create it" is the most
  *  common way a worker writes its report to the wrong place. */
@@ -617,25 +657,37 @@ function scaffoldWorker(config, name, taskFile, taskId, { busy = false } = {}) {
     const path = join(dir, file);
     if (!existsSync(path)) writeFileSync(path, "", "utf8");
   }
+  let staged = null;
   if (typeof taskFile === "string" && existsSync(taskFile)) {
     const original = readFileSync(taskFile, "utf8");
-    // Re-dispatching the same file must not stack ids: drop any old one first.
-    const body = original.replace(/^TASK-ID:.*\r?\n/m, "").replace(/^\s*\r?\n/, "");
-    const stamped = `TASK-ID: ${taskId || newTaskId(name)}\n\n${body}`;
+    // Re-dispatching the same file must not stack ids or receipt footers: drop
+    // both first, then add one of each. The footer is specific enough to strip.
+    const body = original
+      .replace(/^TASK-ID:.*\r?\n/m, "")
+      .replace(/^\s*\r?\n/, "")
+      .replace(/\n## 回执（fleet 自动追加）[\s\S]*$/, "");
+    // The last mile is part of the protocol, not a tip: a worker that writes
+    // REPORT.md and ends its turn has not woken anybody. Keep it idempotent.
+    const withReceipt = /fleet(?:\.mjs)?\s+submit/.test(body)
+      ? body
+      : `${body.trimEnd()}\n${receiptFooter(config, name)}\n`;
+    const stamped = `TASK-ID: ${taskId || newTaskId(name)}\n\n${withReceipt}`;
     // A worker that is still running must keep its own TASK.md: overwriting it
     // changes the task identity mid-flight, and it re-reads that file.
     const target = join(dir, busy ? `TASK.queued-${localStamp()}.md` : "TASK.md");
-    if (busy || resolve(taskFile) !== resolve(join(dir, "TASK.md"))) {
-      if (!busy && existsSync(target)) {
-        renameSync(target, join(dir, `TASK.prev-${localStamp()}.md`));
-      }
-      writeFileSync(target, stamped, "utf8");
-      if (busy) {
-        console.log(`fleet: ${name} is mid-task — the new TASK sits in ${basename(target)}; TASK.md was left alone`);
-      }
+    // Always write the staged copy: when the source already is TASK.md, this is
+    // what stamps the id and adds the receipt footer. The worker's prompt is
+    // then this file, so it sees the footer even if it never opens TASK.md.
+    if (!busy && existsSync(target) && resolve(taskFile) !== resolve(target)) {
+      renameSync(target, join(dir, `TASK.prev-${localStamp()}.md`));
+    }
+    writeFileSync(target, stamped, "utf8");
+    staged = target;
+    if (busy) {
+      console.log(`fleet: ${name} is mid-task — the new TASK sits in ${basename(target)}; TASK.md was left alone`);
     }
   }
-  return dir;
+  return { dir, staged };
 }
 
 /** What the worker's report says about itself: the STATUS line, the `FOR:` id it
@@ -648,17 +700,7 @@ function reportInfo(config, name) {
   if (!existsSync(path)) return { path, status: null, mtimeMs: 0, forTask: null, pending: null };
   try {
     const text = readFileSync(path, "utf8");
-    const lines = text.split(/\r?\n/).map((line) => line.trim());
-    const status = lines.findLast((line) => /^STATUS:\s*\S+/.test(line));
-    const forTask = lines.find((line) => /^FOR:\s*\S+/.test(line));
-    const pending = lines.findLast((line) => /^PENDING:\s*\S+/.test(line));
-    return {
-      path,
-      status: status ? status.replace(/^STATUS:\s*/, "") : null,
-      forTask: forTask ? forTask.replace(/^FOR:\s*/, "") : null,
-      pending: pending ? pending.replace(/^PENDING:\s*/, "") : null,
-      mtimeMs: statSync(path).mtimeMs,
-    };
+    return { path, ...reportFacts(text), mtimeMs: statSync(path).mtimeMs };
   } catch (error) {
     return { path, status: null, mtimeMs: 0, forTask: null, pending: null };
   }
@@ -704,6 +746,17 @@ function cmdInit(config, name) {
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(join(config.root, ".fleet", "RUN"), `${run}\n`, "utf8");
   ensureGitignore({ ...config, stateDir });
+  // Record who the dispatcher is before any worker exists, so `fleet submit`
+  // can wake this session even if the first dispatch is still being typed.
+  const runConfig = {
+    ...config,
+    stateDir,
+    workersDir: stateDir,
+    registryPath: join(stateDir, "fleet.json"),
+    run,
+    runSource: "init",
+  };
+  if (!config.dryRun) writeRegistry(runConfig, stampDispatcher(readRegistry(runConfig)));
   console.log(`fleet: run "${run}" -> ${stateDir}`);
   console.log("fleet: .fleet/RUN 已写入 —— 本仓库后续的 fleet 命令默认都用这个 run。");
   console.log("fleet: 并行开第二个调度会话时用 --run <name> 分开，别共用这个名字。");
@@ -736,13 +789,16 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
       // Silently doing nothing here is how a quickstart ends with zero work in flight.
       console.log(`fleet: ${name} already registered (session ${known.sessionId}) — dispatching to it`);
       const taskId = newTaskId(name);
+      let staged = null;
       if (!config.dryRun) {
         const state = await stateOf(config, known.sessionId);
-        scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined, taskId, {
+        ({ staged } = scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined, taskId, {
           busy: Boolean(state && state.running),
-        });
+        }));
       }
-      await cmdSend(config, registry, name, { ...thenPrompt, taskId }, "prompt");
+      // Send the staged copy (TASK-ID + receipt footer), not the raw source.
+      const sendFlags = staged ? { ...thenPrompt, file: staged, taskId } : { ...thenPrompt, taskId };
+      await cmdSend(config, registry, name, sendFlags, "prompt");
       return known;
     }
     console.log(`fleet: ${name} already registered (session ${known.sessionId}) — use --force for a fresh session`);
@@ -774,11 +830,12 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
   }
   writeRegistry(config, stampDispatcher({ ...registry, workers }));
   const taskId = thenPrompt ? newTaskId(name) : null;
-  scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined, taskId);
+  const scaffold = scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined, taskId);
   console.log(`fleet: ${name} -> session ${sessionId} in ${cwd}`);
 
   if (thenPrompt) {
-    await cmdSend(config, { ...registry, workers }, name, { ...thenPrompt, taskId }, "prompt");
+    const sendFlags = scaffold.staged ? { ...thenPrompt, file: scaffold.staged, taskId } : { ...thenPrompt, taskId };
+    await cmdSend(config, { ...registry, workers }, name, sendFlags, "prompt");
   }
   return entry;
 }
@@ -821,6 +878,249 @@ function cmdAck(config, registry, name) {
   const workers = registry.workers.map((w) => (w.name === name ? { ...w, ackedAt: at } : w));
   writeRegistry(config, stampDispatcher({ ...registry, workers }));
   console.log(`fleet: ${name} acked at ${localStamp()} — its current report no longer gates a stop`);
+}
+
+// ---------------------------------------------------------------- receipts (submit / wake)
+
+/** Parse the lines that make a report machine-readable. `reportInfo` and
+ *  `submit` share this parser so the merge gate and the wake cannot disagree.
+ *  A BOM on a Windows-written file must not hide a first-line `FOR:`. */
+function reportFacts(text) {
+  const lines = String(text).replace(/^\uFEFF/, "").split(/\r?\n/).map((line) => line.trim());
+  const forLine = lines.find((line) => /^FOR:\s*\S+/.test(line));
+  const statusLine = lines.findLast((line) => /^STATUS:\s*\S+/.test(line));
+  const pendingLine = lines.findLast((line) => /^PENDING:\s*\S+/.test(line));
+  return {
+    forTask: forLine ? forLine.replace(/^FOR:\s*/, "") : null,
+    status: statusLine ? statusLine.replace(/^STATUS:\s*/, "") : null,
+    pending: pendingLine ? pendingLine.replace(/^PENDING:\s*/, "") : null,
+  };
+}
+
+function reportDigest(text) {
+  return createHash("sha256").update(String(text), "utf8").digest("hex").slice(0, 16);
+}
+
+function wakeLedgerPath(config) {
+  return join(config.stateDir, "wakes.log");
+}
+
+/** Last wake attempt for a worker. Only `sent` with the same key suppresses a
+ *  retry; a failed attempt must stay retryable. */
+function lastWake(config, name) {
+  const path = wakeLedgerPath(config);
+  if (!existsSync(path)) return null;
+  try {
+    const lines = readFileSync(path, "utf8").split(/\r?\n/).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const [at, worker, key, status, dispatcher, result] = lines[i].split("\t");
+      if (worker === name) return { at, key, status, dispatcher, result };
+    }
+  } catch {
+    // A ledger that cannot be read must not stop a wake.
+  }
+  return null;
+}
+
+function logWake(config, name, key, status, dispatcher, result) {
+  if (config.dryRun) return;
+  try {
+    appendFileSync(
+      wakeLedgerPath(config),
+      `${new Date().toISOString()}\t${name}\t${key}\t${String(status ?? "-").replace(/[\t\r\n]+/g, " ")}\t${dispatcher || "-"}\t${result}\n`,
+      "utf8",
+    );
+  } catch {
+    // A ledger that cannot be written must not stop a wake.
+  }
+}
+
+function reportKey(worker, facts, digest) {
+  return [worker.taskId || "-", facts.forTask || "-", facts.status || "NO_STATUS", digest].join("|");
+}
+
+/** The prompt that lands in the dispatcher's session. It has to be actionable
+ *  without this conversation: which report, where the run lives, and what to do
+ *  before merging. The last line makes an accidental duplicate turn cheap. */
+function wakeMessage(config, worker, facts) {
+  const script = "~/.agents/skills/fleet/scripts/fleet.mjs";
+  return [
+    `[fleet wake] ${worker.name} published REPORT.md — STATUS: ${facts.status || "(missing)"}${facts.forTask ? ` (FOR: ${facts.forTask})` : ""}`,
+    "",
+    `run: ${config.run}`,
+    `state: ${config.stateDir}`,
+    `report: ${join(config.workersDir, worker.name, "REPORT.md")}`,
+    "",
+    "Read it before deciding anything:",
+    `  node ${script} report "${worker.name}" --state-dir "${config.stateDir}"`,
+    `  node ${script} ready "${worker.name}" --state-dir "${config.stateDir}"`,
+    `After reading/merging: node ${script} ack "${worker.name}" --state-dir "${config.stateDir}"`,
+    "",
+    "If this report was already handled, reply \"already handled\" and stop.",
+  ].join("\n");
+}
+
+/** Wake the dispatcher by sending its pi-web session a prompt. This is the same
+ *  route `fleet send` uses, not the background-completion notification, so the
+ *  local mailbox patch is not in the path. A dead pi-web leaves the report on
+ *  disk and returns EXIT.FAIL instead of losing both. */
+async function wakeDispatcher(config, registry, worker, facts, digest, flags) {
+  if (flags["no-wake"]) {
+    console.log("fleet: wake skipped (--no-wake)");
+    return EXIT.OK;
+  }
+  const dispatcher = registry.dispatcher?.sessionId;
+  if (!dispatcher) {
+    console.error(`fleet: WAKE FAILED — no dispatcher recorded in ${join(config.stateDir, "fleet.json")}`);
+    console.error("  A report is not a wake by itself. Run `fleet init` / `dispatch` / `ack` from the dispatcher session first.");
+    return EXIT.FAIL;
+  }
+  if (String(process.env.PI_SESSION_ID || "") === dispatcher) {
+    console.log("fleet: wake skipped — this session is the dispatcher (already awake)");
+    logWake(config, worker.name, reportKey(worker, facts, digest), facts.status, dispatcher, "self");
+    return EXIT.OK;
+  }
+
+  const key = reportKey(worker, facts, digest);
+  const previous = lastWake(config, worker.name);
+  if (!flags.force && previous && previous.key === key && previous.result === "sent" && previous.dispatcher === dispatcher) {
+    console.log(`fleet: wake already sent for this report (${localStamp(new Date(previous.at))}) — pass --force to resend`);
+    return EXIT.OK;
+  }
+  // VERIFYING is "not finished"; waking on it makes the dispatcher read a
+  // half-written receipt. BLOCKED and DONE are the two terminal signals.
+  if (/^VERIFYING/i.test(facts.status || "") && !flags["wake-any"]) {
+    console.log("fleet: wake deferred — STATUS: VERIFYING (submit again at DONE/BLOCKED, or pass --wake-any)");
+    logWake(config, worker.name, key, facts.status, dispatcher, "deferred");
+    return EXIT.OK;
+  }
+
+  if (config.dryRun) {
+    await apiRequest(config, "POST", `/api/agent/${dispatcher}`, { type: "prompt", message: wakeMessage(config, worker, facts) });
+    return EXIT.OK;
+  }
+
+  try {
+    const payload = await apiRequest(config, "POST", `/api/agent/${dispatcher}`, {
+      type: "prompt",
+      message: wakeMessage(config, worker, facts),
+    });
+    if (payload.success === false) {
+      throw new ApiError(`dispatcher rejected the wake: ${JSON.stringify(payload).slice(0, 300)}`);
+    }
+    logWake(config, worker.name, key, facts.status, dispatcher, "sent");
+    console.log(`fleet: wake -> dispatcher ${dispatcher} accepted (${facts.status || "NO STATUS"})`);
+    return EXIT.OK;
+  } catch (error) {
+    logWake(config, worker.name, key, facts.status, dispatcher, "failed");
+    console.error(`fleet: WAKE FAILED — ${String(error.message || error).split("\n")[0]}`);
+    console.error("  the report is on disk; the dispatcher was NOT woken. Retry with `fleet wake --report <path>`.");
+    return EXIT.FAIL;
+  }
+}
+
+/** `--report` makes the path authoritative: run dir, worker name and fleet.json
+ *  are derived from it. A worker in a worktree then cannot publish into the
+ *  stale `.fleet/` snapshot by forgetting --state-dir. */
+function resolveReceipt(config, name, flags) {
+  if (typeof flags.report === "string") {
+    const report = resolve(flags.report);
+    if (basename(report) !== "REPORT.md") {
+      fail(`--report must point at REPORT.md, not ${basename(report)}`);
+    }
+    const stateDir = dirname(dirname(report));
+    const derived = basename(dirname(report));
+    if (name && name !== derived) fail(`--report belongs to ${derived}, not ${name}`);
+    return {
+      config: {
+        ...config,
+        stateDir,
+        workersDir: stateDir,
+        registryPath: join(stateDir, "fleet.json"),
+        run: basename(stateDir),
+        runSource: "--report",
+      },
+      name: derived,
+      report,
+    };
+  }
+  if (!name) fail("usage: fleet submit <name> [--report <abs REPORT.md>]  (or --report alone)");
+  const clean = assertName(name, "worker name");
+  return { config, name: clean, report: join(config.workersDir, clean, "REPORT.md") };
+}
+
+function receiptWorker(target, flags) {
+  const registry = readRegistry(target.config);
+  const worker = registry.workers.find((entry) => entry.name === target.name);
+  if (!worker) {
+    fail(`${target.name} is not registered in ${target.config.registryPath}. ` +
+      "This is usually a worktree's stale .fleet snapshot — use the absolute REPORT path from TASK.md.");
+  }
+  if (typeof flags.report === "string" && !registry.dispatcher?.sessionId && !flags["no-wake"]) {
+    fail(`no dispatcher recorded in ${target.config.registryPath} — this is probably a worktree snapshot.\n` +
+      "  Use the absolute path under the main repo's .fleet/<run>/<name>/REPORT.md.");
+  }
+  return { registry, worker };
+}
+
+/** Write (or validate) the receipt, then wake the dispatcher. The report is the
+ *  source of truth: a failed wake does not roll it back. */
+async function cmdSubmit(config, name, flags) {
+  const target = resolveReceipt(config, name, flags);
+  const { registry, worker } = receiptWorker(target, flags);
+
+  let text;
+  if (typeof flags.from === "string") {
+    const source = resolve(flags.from);
+    if (!existsSync(source)) fail(`--from ${source} does not exist`);
+    text = readFileSync(source, "utf8");
+  } else {
+    if (!existsSync(target.report)) fail(`no report at ${target.report} — write it first, or pass --from <draft>`);
+    text = readFileSync(target.report, "utf8");
+  }
+  text = text.replace(/^\uFEFF/, "");
+  const facts = reportFacts(text);
+
+  if (!facts.status) console.log("fleet: warning — REPORT.md has no STATUS line; `fleet ready` will refuse");
+  if (!facts.forTask) console.log("fleet: warning — REPORT.md has no FOR: line; the dispatcher must fall back to mtime");
+  else if (worker.taskId && facts.forTask !== worker.taskId) {
+    console.log(`fleet: warning — REPORT answers ${facts.forTask}, the current dispatch is ${worker.taskId}`);
+  }
+
+  if (typeof flags.from === "string") {
+    const current = existsSync(target.report) ? readFileSync(target.report, "utf8").replace(/^\uFEFF/, "") : null;
+    if (current === text) {
+      console.log(`fleet: report unchanged -> ${target.report}`);
+    } else if (target.config.dryRun) {
+      console.log(`[dry-run] would write ${target.report} (${text.length} chars)`);
+    } else {
+      mkdirSync(dirname(target.report), { recursive: true });
+      const tmp = `${target.report}.tmp-${process.pid}`;
+      try {
+        writeFileSync(tmp, text, "utf8");
+        renameSync(tmp, target.report);
+      } catch (error) {
+        try { unlinkSync(tmp); } catch { /* nothing to clean */ }
+        fail(`cannot write ${target.report}: ${error.message}`);
+      }
+      console.log(`fleet: report written -> ${target.report}`);
+    }
+  } else {
+    console.log(`fleet: report -> ${target.report}`);
+  }
+  console.log(`fleet: FOR: ${facts.forTask || "(none)"}  STATUS: ${facts.status || "(missing)"}`);
+  return await wakeDispatcher(target.config, registry, worker, facts, reportDigest(text), flags);
+}
+
+async function cmdWake(config, name, flags) {
+  const target = resolveReceipt(config, name, flags);
+  const { registry, worker } = receiptWorker(target, flags);
+  if (!existsSync(target.report)) fail(`no report at ${target.report} — nothing to wake about`);
+  const text = readFileSync(target.report, "utf8").replace(/^\uFEFF/, "");
+  const facts = reportFacts(text);
+  console.log(`fleet: report -> ${target.report}`);
+  console.log(`fleet: FOR: ${facts.forTask || "(none)"}  STATUS: ${facts.status || "(missing)"}`);
+  return await wakeDispatcher(target.config, registry, worker, facts, reportDigest(text), flags);
 }
 
 /** The Stop gate, asked by the `fleet_gate` hook. Disk-only on purpose: a Stop
@@ -913,6 +1213,8 @@ async function cmdStatus(config, registry, flags) {
     return;
   }
   console.log(`fleet: run=${config.run} (${config.runSource})  ${config.stateDir}`);
+  const dispatcherId = registry.dispatcher?.sessionId;
+  console.log(`fleet: dispatcher=${dispatcherId ? `${dispatcherId.slice(0, 8)}… (submit wakes this session)` : "(none — run fleet init/dispatch/ack from the dispatcher session)"}`);
   if (rows.length === 0) {
     console.log(`fleet: no workers registered; pi-web running sessions: ${running.size}`);
     return;
@@ -1287,6 +1589,10 @@ function usage() {
   fleet ack <name>                               mark its current report handled
   fleet report [<name>] [--lines N | --tail N | --grep <re> | --status-only] [--path <file>]
                                                  no name + --path = read any report file
+  fleet submit [<name>] --report <abs REPORT.md> [--from <draft>] [--no-wake]
+                                                 publish the receipt and wake the
+                                                 dispatcher's pi-web session (deduped)
+  fleet wake [<name>] [--report <abs REPORT.md>]   re-send that wake (--force to resend)
   fleet list | forget <name>
   fleet gc [--base main] [--keep a,b] [--apply] [--offline]
                                                  list merged+clean trees across every run;
@@ -1299,6 +1605,9 @@ function usage() {
   --password <pw>     or PI_WEB_PASSWORD
   --min-free-gb <n>   refuse to create a worktree below this free space (default 5)
   --dry-run           print the request instead of sending it
+  --force             resend a wake that was already sent (submit/wake)
+  --wake-any          wake even when STATUS is VERIFYING
+  --no-wake           write/validate the report but do not wake
 
   exit: 0 ok · 1 failed · 2 watch timeout · 3 pi-web unreachable · 64 usage`);
 }
@@ -1341,6 +1650,8 @@ async function main() {
         case "gate": return cmdGate(config, registry, flags);
         case "ack": cmdAck(config, registry, positional[0]); break;
         case "report": cmdReport(config, registry, positional[0], flags); break;
+        case "submit": return await cmdSubmit(config, positional[0], flags);
+        case "wake": return await cmdWake(config, positional[0], flags);
         case "list": cmdList(config, registry); break;
         case "forget": cmdForget(config, registry, positional[0]); break;
         case "gc": await cmdGc(config, flags); break;
