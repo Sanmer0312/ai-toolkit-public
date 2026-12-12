@@ -41,7 +41,7 @@ sessionFile          会话文件绝对路径
 | `fleet new <name> --cwd <path>` | `POST /api/agent/new {type:"ensure_session"}` | 打印 session id；不产生模型调用 |
 | `fleet new <name> --worktree <branch> [--base <ref>]` | 先 `git worktree add`，再 ensure_session | 工作树路径与分支 |
 | `fleet new <name> … --force` | 同 worktree、新会话 | 上一轮的会话留在侧栏，登记表换到新 id |
-| `fleet dispatch <name> … --file TASK.md` | 未登记：new + prompt；**已登记：直接 prompt** | `accepted (running=… pending=… ctx=…)`；`--file` 会被复制成 `<worker>/TASK.md`（带 TASK-ID / 回执 footer 的副本），**这个副本就是发给工人的 prompt** |
+| `fleet dispatch <name> … --file TASK.md` | 未登记：new + prompt；**已登记：直接 prompt** | `accepted (running=… pending=… ctx=…)`；`--file` 会被复制成 `<worker>/TASK.md`（带 TASK-ID / 回执 footer 的副本），**这个副本就是发给工人的 prompt**。带 `--task <plan-task-id>` 时还会更新该 run 的 `scheduler/state.json`；**这些全部按 run 解析结果落盘（`.fleet/RUN` 优先），漏带 `--run` 会三处一起落错** |
 | `fleet send <name> --file\|--message` | `POST … {type:"prompt"}` | 同上；忙时 `pending` 会涨 |
 | `fleet steer <name> --file\|--message` | `{type:"steer"}` | 当前工具跑完后、下次模型调用前送到 |
 | `fleet follow-up <name>` | `{type:"follow_up"}` | 没有工具调用、没有 steer 时才送 |

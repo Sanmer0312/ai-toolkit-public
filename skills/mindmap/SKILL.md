@@ -5,6 +5,8 @@ description: 在 Freeplane 的 .mm（纯 XML）脑图上读写：读整棵树、
 
 # mindmap —— Freeplane 图的定点读写
 
+> **在 Claude Code 里**：命令与纪律完全相同；脚本取 `$env:USERPROFILE\.agents\skills\mindmap\scripts\mm.mjs`。
+
 ## 这条路的根据
 
 真源是图形界面里那张图（Freeplane `.mm`，纯 XML、一行一个节点），不是 Markdown、也不是截图。
@@ -19,7 +21,7 @@ description: 在 Freeplane 的 .mm（纯 XML）脑图上读写：读整棵树、
 
 ## 命令
 
-脚本只有一份，在 agents 份里，两份技能都调它：
+脚本只有一份，在技能目录里：
 
 ```powershell
 $MM = "$env:USERPROFILE\.agents\skills\mindmap\scripts\mm.mjs"

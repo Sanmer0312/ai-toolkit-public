@@ -311,6 +311,42 @@ node $S gate
 
 **判据**：没有 `SLEEP-OK` 只 defer，不切会话；自动每天最多 1 次（手动 `--prepare` 也算当天一次）；`apply` 仍然要人写审批文件。配置、marker 命令和 19 条离线断言 + 12 条 pi-web helper 断言的说明在 `harness/sleep/README.md`。
 
+## 计划与验收（调度侧）
+
+`.fleet/<run>/scheduler/` 归调度所有；transport 只读写 `fleet.json` 与工人目录，两边不写对方的文件。
+
+```bash
+node $S plan init <run> --plan plan.json
+node $S plan check <run>            # 环 / 未知依赖 / 写冲突 / checker 缺失
+node $S plan preview <run>          # preview.rN.md + 三个 hash
+node $S plan approve <run> --scope plan --by <who> \
+  --preview-sha256 <h> --criteria-sha256 <h> --plan-sha256 <h>
+node $S plan revise <run> --reason "…"
+node $S verify <run> <task-id> --worker <name>
+node $S tick <run> [--merge] [--rollback]
+```
+
+- **`tick` 只推进已派出的任务**：`dispatched → reported → verified → accepted`（`--merge` 才合并），
+  它不建会话。派活时带 `--task <plan-task-id>`，transport 顺手把 `state.json` 标成 `dispatched`
+  并记下 `dispatch_base`；不带 `--task` 就只发消息，调度侧不知道这单已经派出。
+- **run 默认取 `.fleet/RUN`（没有则 `PI_SESSION_ID`）**。漏带 `--run` 时，TASK/REPORT 会落到默认
+  run，`--task` 也会更新那个 run 的 `state.json`；症状是「任务明明做完了，调度侧还是 pending」。
+  派活前看一眼 `status` 顶行的 `run=`，或每次都显式带 `--run`。
+- **`STATUS: DONE` 但没有提交**（`base...HEAD` 空 diff）判 `no_diff`，按一次失败重试，
+  用尽后 `failed`。不要把空 patch 当成 `patch_apply_failed`——那是两种情况。
+
+- checker 跑在 `base...branch` 的 patch 上（临时 detached worktree），**不在工人树里跑**；
+  判据是 `RESULT: PASS|FAIL|NOT ASSESSED` 加 exit 0/1/2。
+- `criteria_sha256` 覆盖每个 task 的 verify 清单 + checker 入口 + 依赖树：`.mjs/.js/.cjs/.ts` 的相对 import、
+  `.sh` 的 `source`/`.`、`.gd` 的 `res://` preload/load/extends（`res://` 默认解析到仓库根，
+  `FLEET_GODOT_ROOT` 或 `--godot-root` 覆盖）。依赖改动 → 审批作废，必须 `plan --revise` 重冻。
+- 工人**必须先 commit**：脏树直接判 `dirty_tree` 并拒绝验收（patch 是 `base...HEAD`）。
+- 写范围越界判 `path_violation`；证据落 `.fleet/<run>/scheduler/tasks/<id>/verify/`
+  （`verify.json`、`worker.patch`、每个 checker 的 `.out.txt`）。
+- 2026-12-13 真 pi-web 单任务 smoke：`w1` 派 `w1@20261213-040502` → 回 `STATUS: DONE`（commit `0feae3c`）
+  → `fleet ready` READY → `fleet verify live T1` PASS（patch 只含 `src/a.txt`）。
+  本地夹具还覆盖了 FAIL / NOT_ASSESSED / path_violation / 合并后回滚；**并发、重试、多任务尚未跑**。
+
 ## 磁盘：一棵树多大，什么时候回收
 
 **每棵 worktree 是完整 checkout，不是指针。** 实测（一个 Godot 游戏仓，2026-12-03）：git 跟踪 384 MB，其中 348 MB 是 `production/qa/evidence` 的测试证据；再加各树自己生成的 `build/maps` 120–240 MB、导出 exe 105 MB，一棵没清的树能到 650 MB。42 棵 = 12 GB。

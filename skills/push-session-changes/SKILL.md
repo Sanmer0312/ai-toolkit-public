@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # 提交本次会话的改动到远端
 
-把**本次会话中你（Codex）修改/新增/删除过的文件**提交并推送到远端。不要夹带与本次会话无关的改动。
+把**本次会话中你（当前 harness）修改/新增/删除过的文件**提交并推送到远端。不要夹带与本次会话无关的改动。
 
 ## 步骤
 
@@ -14,7 +14,7 @@ disable-model-invocation: true
    - `git rev-parse --show-toplevel` 确认在 git 仓库内；不是仓库则告知用户并停止。
    - `git branch --show-current` 获取当前分支，以这条命令的实时输出为准，不要用会话开头的 git 状态快照判断。
      - 在非默认分支上：**直接提交到当前分支，不新建分支**，无论分支名是否与本次任务相符。
-     - 只有在默认分支（main/master）上或处于 detached HEAD（输出为空）时，才新建分支（如 `Codex/<简短主题>`）再提交。
+     - 只有在默认分支（main/master）上或处于 detached HEAD（输出为空）时，才新建分支（如 `<harness>/<简短主题>`，例如 `claude/xxx`、`codex/xxx`）再提交。
    - `git remote -v` 确认存在远端；没有则告知用户并停止。
 
 2. **确定本次会话涉及的文件**
@@ -34,8 +34,9 @@ disable-model-invocation: true
    - 提交信息末尾加上署名，**不要照抄固定的模型名**，按以下顺序取值：
      1. 会话中 system-reminder 给出的 attribution 行，有则原样使用；
      2. 否则用当前实际运行的模型名，格式为：
-        ```
-        Co-Authored-By: Codex <当前模型名> <noreply@anthropic.com>
+        ```text
+        Co-Authored-By: <harness 名> <当前模型名> <noreply@anthropic.com>
+        （Claude Code 写 `Claude`，pi / Codex 写 `Codex`；不要写死另一个）
         ```
    - **`git add` 报“路径被 .gitignore 忽略”时不要想当然**：多个路径一起传时，只要有一个路径被拒，整条命令都会失败退出，其余文件也不会被暂存、也不会有提交。此时必须先逐个核实，不得直接得出“该文件不该提交/没被提交”的结论：
      - `git ls-files <path>` 看文件是否**已被跟踪**。已跟踪的文件即使匹配 `.gitignore` 也照常显示修改（`git status` 里的 `M`），可以正常 `git add` 并提交，属于本次会话改动就应一并提交。

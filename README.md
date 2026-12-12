@@ -10,8 +10,7 @@
 |---|---|---|
 | `hooks/` | `honesty_gate`（Stop）、`write_guard`（PreToolUse Write/Edit）、`subagent_gate`（SubagentStop）；纯 Python 标准库 | `~/.pi/agent/hooks/` |
 | `extensions/` | `auto-allow`、`claude-project-dir`、`claude-skill-alias`、`memory-caretaker` | `~/.pi/agent/extensions/` |
-| `skills/agents/` | fleet、mindmap、push-session-changes、game-ui-mockup（Codex 变体） | `~/.agents/skills/` |
-| `skills/claude/` | 同上（Claude Code / pi 变体） | `~/.claude/skills/` |
+| `skills/` | fleet、mindmap、push-session-changes、game-ui-mockup | `~/.agents/skills/` 与 `~/.claude/skills/`（同一目录） |
 | `tools/` | `reindex-sessions.cjs`（pi-session-search 索引重建） | `~/.pi/agent/tools/` |
 | `settings.hooks.json` | 三条闸门注册的模板 | 手工合并进 `~/.claude/settings.json` |
 
