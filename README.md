@@ -1,7 +1,7 @@
 # pi / Claude Code 用户级 hooks 与扩展（公共子集）
 
 本仓是 ai-toolkit 私有仓的 `public/` 子目录导出，只包含可以公开的部分：
-诚实话闸门、几个 pi 扩展、两个通用技能和一个小工具。
+诚实话闸门、几个 pi 扩展、一组通用技能和一个小工具。
 私有偏好、VPN 自动化、版本锁定补丁、机器清单不在本仓。
 
 ## 包含
@@ -10,7 +10,7 @@
 |---|---|---|
 | `hooks/` | `honesty_gate`（Stop）、`write_guard`（PreToolUse Write/Edit）、`subagent_gate`（SubagentStop）；纯 Python 标准库 | `~/.pi/agent/hooks/` |
 | `extensions/` | `auto-allow`、`claude-project-dir`、`claude-skill-alias`、`memory-caretaker` | `~/.pi/agent/extensions/` |
-| `skills/agents/` | fleet、mindmap、push-session-changes（Codex 变体） | `~/.agents/skills/` |
+| `skills/agents/` | fleet、mindmap、push-session-changes、game-ui-mockup（Codex 变体） | `~/.agents/skills/` |
 | `skills/claude/` | 同上（Claude Code / pi 变体） | `~/.claude/skills/` |
 | `tools/` | `reindex-sessions.cjs`（pi-session-search 索引重建） | `~/.pi/agent/tools/` |
 | `settings.hooks.json` | 三条闸门注册的模板 | 手工合并进 `~/.claude/settings.json` |
