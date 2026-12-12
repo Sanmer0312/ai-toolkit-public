@@ -177,13 +177,99 @@ function stampDispatcher(registry) {
   return { ...registry, dispatcher: { sessionId, sessionFile, at: new Date().toISOString() } };
 }
 
+function readSleepMarker(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** SLEEP-DONE is written by the sleeping session after it re-pointed itself.
+ *  While the registry still carries the old id, any send/wake to it would land
+ *  in a session that is about to be replaced — refuse instead of losing work. */
+function assertWorkerNotSlept(config, name, sessionId) {
+  const done = readSleepMarker(join(config.workersDir, name, "SLEEP-DONE"));
+  if (done?.oldSessionId && done.oldSessionId === sessionId) {
+    fail(`${name} slept (session ${done.oldSessionId} -> ${done.newSessionId || "?"}); re-register the new session before sending.`);
+  }
+}
+
+function assertDispatcherNotSlept(config, dispatcher) {
+  const done = readSleepMarker(join(config.stateDir, "SLEEP-DONE"));
+  if (done?.oldSessionId && done.oldSessionId === dispatcher) {
+    fail(`dispatcher slept (session ${done.oldSessionId} -> ${done.newSessionId || "?"}); re-register it before waking.`);
+  }
+}
+
+/** A fresh session must not inherit the previous session's sleep gate. */
+function clearSleepMarkers(config, name) {
+  for (const file of [join(config.workersDir, name, "SLEEP-OK"), join(config.workersDir, name, "SLEEP-DONE")]) {
+    try { unlinkSync(file); } catch { /* absent */ }
+  }
+}
+
+function writeSleepMarker(file, marker) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify(marker, null, 2)}\n`, "utf8");
+  renameSync(tmp, file);
+}
+
+/** Worker-side gate: written only after `submit --no-wake`, never by a plain
+ *  submit. The extension sees it on the worker's next settled turn. */
+function writeWorkerSleepOk(config, name, sessionId, report, text) {
+  const file = join(config.workersDir, name, "SLEEP-OK");
+  writeSleepMarker(file, {
+    version: 1,
+    role: "worker",
+    name,
+    sessionId,
+    report: report.replace(/\\/g, "/"),
+    reportSha256: createHash("sha256").update(text, "utf8").digest("hex"),
+    submittedAt: new Date().toISOString(),
+  });
+  return file;
+}
+
+/** Director-side gate: `fleet gate` writes it (all workers idle) and removes it
+ *  as soon as one worker is in flight or a report is waiting. */
+function writeDirectorSleepOk(config, sessionId) {
+  const file = join(config.stateDir, "SLEEP-OK");
+  writeSleepMarker(file, {
+    version: 1,
+    role: "director",
+    name: "director",
+    sessionId,
+    report: "",
+    reportSha256: "",
+    submittedAt: new Date().toISOString(),
+  });
+  return file;
+}
+
+function removeWorkerSleepOk(config, name) {
+  try { unlinkSync(join(config.workersDir, name, "SLEEP-OK")); } catch { /* absent */ }
+}
+
+function isDispatcherSession(registry) {
+  const sessionId = String(process.env.PI_SESSION_ID || "");
+  return Boolean(sessionId) && registry.dispatcher?.sessionId === sessionId;
+}
+
 /** Keep the machine-local bits out of git, leave the audit trail (TASK/REPORT) in.
  *  A project that wants `.fleet` fully local can put `*` in the top-level file. */
 function ensureGitignore(config) {
   const top = join(config.root, ".fleet", ".gitignore");
   if (!existsSync(top)) {
     mkdirSync(dirname(top), { recursive: true });
-    writeFileSync(top, "RUN\n*/fleet.json\n", "utf8");
+    writeFileSync(top, "RUN\n*/fleet.json\nSLEEP-OK\nSLEEP-DONE\n", "utf8");
+  } else {
+    // Existing runs predate the sleep markers; append only what is missing.
+    const text = readFileSync(top, "utf8");
+    const lines = new Set(text.split(/\r?\n/));
+    const missing = ["SLEEP-OK", "SLEEP-DONE"].filter((name) => !lines.has(name));
+    if (missing.length) appendFileSync(top, `${missing.join("\n")}\n`, "utf8");
   }
   const local = join(config.stateDir, ".gitignore");
   if (!existsSync(local)) writeFileSync(local, "fleet.json\n", "utf8");
@@ -701,7 +787,7 @@ function reportInfo(config, name) {
   try {
     const text = readFileSync(path, "utf8");
     return { path, ...reportFacts(text), mtimeMs: statSync(path).mtimeMs };
-  } catch (error) {
+  } catch {
     return { path, status: null, mtimeMs: 0, forTask: null, pending: null };
   }
 }
@@ -779,9 +865,9 @@ function resolveTarget(config, name, flags) {
   return { cwd: made.path, branch: made.branch };
 }
 
-async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
-  if (!name) fail("usage: fleet new <name> --cwd <path> [--worktree <branch>] [--base <ref>]");
-  name = assertName(name, "worker name");
+async function cmdNew(config, registry, workerName, flags, { thenPrompt } = {}) {
+  if (!workerName) fail("usage: fleet new <name> --cwd <path> [--worktree <branch>] [--base <ref>]");
+  const name = assertName(workerName, "worker name");
   const known = registry.workers.find((entry) => entry.name === name);
   if (known && !flags.force) {
     if (thenPrompt) {
@@ -797,7 +883,10 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
         }));
       }
       // Send the staged copy (TASK-ID + receipt footer), not the raw source.
-      const sendFlags = staged ? { ...thenPrompt, file: staged, taskId } : { ...thenPrompt, taskId };
+      const noStamp = flags["no-stamp"] ? { "no-stamp": true } : {};
+      const sendFlags = staged
+        ? { ...thenPrompt, ...noStamp, file: staged, taskId }
+        : { ...thenPrompt, ...noStamp, taskId };
       await cmdSend(config, registry, name, sendFlags, "prompt");
       return known;
     }
@@ -828,13 +917,17 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
     console.log(`[dry-run] would create ${join(config.workersDir, name)}`);
     return entry;
   }
-  writeRegistry(config, stampDispatcher({ ...registry, workers }));
+  clearSleepMarkers(config, name);
+  writeRegistry(config, flags["no-stamp"] ? { ...registry, workers } : stampDispatcher({ ...registry, workers }));
   const taskId = thenPrompt ? newTaskId(name) : null;
   const scaffold = scaffoldWorker(config, name, typeof flags.file === "string" ? flags.file : undefined, taskId);
   console.log(`fleet: ${name} -> session ${sessionId} in ${cwd}`);
 
   if (thenPrompt) {
-    const sendFlags = scaffold.staged ? { ...thenPrompt, file: scaffold.staged, taskId } : { ...thenPrompt, taskId };
+    const noStamp = flags["no-stamp"] ? { "no-stamp": true } : {};
+    const sendFlags = scaffold.staged
+      ? { ...thenPrompt, ...noStamp, file: scaffold.staged, taskId }
+      : { ...thenPrompt, ...noStamp, taskId };
     await cmdSend(config, { ...registry, workers }, name, sendFlags, "prompt");
   }
   return entry;
@@ -842,6 +935,7 @@ async function cmdNew(config, registry, name, flags, { thenPrompt } = {}) {
 
 async function cmdSend(config, registry, name, flags, type = "prompt") {
   const worker = findWorker(registry, name);
+  assertWorkerNotSlept(config, name, worker.sessionId);
   const message = readMessage(flags);
   // A prompt starts a new task and gets a new id; steer/follow-up keep the one
   // already in flight, because they answer the same task.
@@ -850,15 +944,29 @@ async function cmdSend(config, registry, name, flags, type = "prompt") {
   const payload = await api(config, "POST", `/api/agent/${worker.sessionId}`, { type, message });
   if (payload.dryRun) return;
   if (payload.success === false) fail(`${name} rejected the ${type}: ${JSON.stringify(payload).slice(0, 300)}`);
+  // New work invalidates "ready to sleep": the gate is per quiet period.
+  removeWorkerSleepOk(config, name);
   const state = await stateOf(config, worker.sessionId);
   console.log(`fleet: ${name} ${type} -> accepted (${stateLabel(state)})${taskId ? ` task=${taskId}` : ""}`);
-  const workers = registry.workers.map((w) => {
-    if (w.name !== name) return w;
+  // A switch/auto command can re-point the registry while the prompt is in
+  // flight. Re-read before writing so a stale send cannot clobber a newer
+  // dispatcher or a worker that was adopted to a new session.
+  const latest = readRegistry(config);
+  const latestWorker = latest.workers.find((w) => w.name === name);
+  const sentSessionId = worker.sessionId;
+  const workers = latest.workers.map((w) => {
+    if (w.name !== name || w.sessionId !== sentSessionId) return w;
     const updated = { ...w, lastSentAt: new Date().toISOString(), lastState: stateLabel(state) };
     if (taskId) updated.taskId = taskId;
     return updated;
   });
-  writeRegistry(config, stampDispatcher({ ...registry, workers }));
+  const dispatcherChanged =
+    (registry.dispatcher?.sessionId ?? "") !== (latest.dispatcher?.sessionId ?? "");
+  const base = flags["no-stamp"] || dispatcherChanged ? latest : stampDispatcher(latest);
+  writeRegistry(config, { ...base, workers });
+  if (!latestWorker) {
+    console.log(`fleet: ${name} is no longer registered; registry update kept the newer state`);
+  }
   if (typeof flags.file === "string") {
     console.log(`fleet: sent ${relative(config.root, resolve(flags.file)) || flags.file}`);
   }
@@ -975,6 +1083,7 @@ async function wakeDispatcher(config, registry, worker, facts, digest, flags) {
     console.error("  A report is not a wake by itself. Run `fleet init` / `dispatch` / `ack` from the dispatcher session first.");
     return EXIT.FAIL;
   }
+  assertDispatcherNotSlept(config, dispatcher);
   if (String(process.env.PI_SESSION_ID || "") === dispatcher) {
     console.log("fleet: wake skipped — this session is the dispatcher (already awake)");
     logWake(config, worker.name, reportKey(worker, facts, digest), facts.status, dispatcher, "self");
@@ -1068,6 +1177,7 @@ function receiptWorker(target, flags) {
 async function cmdSubmit(config, name, flags) {
   const target = resolveReceipt(config, name, flags);
   const { registry, worker } = receiptWorker(target, flags);
+  assertWorkerNotSlept(target.config, target.name, worker.sessionId);
 
   let text;
   if (typeof flags.from === "string") {
@@ -1109,12 +1219,23 @@ async function cmdSubmit(config, name, flags) {
     console.log(`fleet: report -> ${target.report}`);
   }
   console.log(`fleet: FOR: ${facts.forTask || "(none)"}  STATUS: ${facts.status || "(missing)"}`);
+  if (flags["no-wake"]) {
+    if (/^VERIFYING/i.test(facts.status || "")) {
+      console.log("fleet: SLEEP-OK not written — STATUS: VERIFYING; submit again at DONE/BLOCKED");
+    } else if (target.config.dryRun) {
+      console.log(`[dry-run] would write ${join(target.config.workersDir, target.name, "SLEEP-OK")}`);
+    } else {
+      const gate = writeWorkerSleepOk(target.config, target.name, worker.sessionId, target.report, text);
+      console.log(`fleet: SLEEP-OK -> ${gate}`);
+    }
+  }
   return await wakeDispatcher(target.config, registry, worker, facts, reportDigest(text), flags);
 }
 
 async function cmdWake(config, name, flags) {
   const target = resolveReceipt(config, name, flags);
   const { registry, worker } = receiptWorker(target, flags);
+  assertWorkerNotSlept(target.config, target.name, worker.sessionId);
   if (!existsSync(target.report)) fail(`no report at ${target.report} — nothing to wake about`);
   const text = readFileSync(target.report, "utf8").replace(/^\uFEFF/, "");
   const facts = reportFacts(text);
@@ -1142,7 +1263,7 @@ function cmdGate(config, registry, flags) {
   const blockers = [];
   const jobs = longrunJobs();
   const watch = armedWatch(jobs);
-  let needWatch = [];
+  const needWatch = [];
   for (const worker of registry.workers) {
     const report = reportInfo(config, worker.name);
     const inFlight = runningJobsFor(worker, jobs).length > 0;
@@ -1156,6 +1277,17 @@ function cmdGate(config, registry, flags) {
   }
   if (needWatch.length && !watch) {
     blockers.push(`${needWatch.join(", ")} still in flight and NO watch is armed — ending this turn loses the next slot (start \`fleet watch\` and \`bg_wait\` in the same turn, or run it in the foreground)`);
+  }
+  // The director may sleep only while every worker is quiet. `fleet gate` is
+  // the Stop hook, so this is the last reliable point to publish the gate; any
+  // in-flight work, unread report or unhandled slot removes a stale one.
+  const unhandled = unhandledSlots(registry, recentSlots(config, 40));
+  if (!config.dryRun && isDispatcherSession(registry)) {
+    if (blockers.length === 0 && needWatch.length === 0 && unhandled.length === 0) {
+      writeDirectorSleepOk(config, registry.dispatcher.sessionId);
+    } else {
+      try { unlinkSync(join(config.stateDir, "SLEEP-OK")); } catch { /* absent */ }
+    }
   }
   if (flags.json) {
     console.log(JSON.stringify({ run: config.run, root: config.root, watchArmed: watch ? watch.id : null, blockers }, null, 2));
@@ -1513,14 +1645,15 @@ async function cmdGc(config, flags) {
         else if (gitSafe(["status", "--porcelain"], worker.cwd).out.trim()) row.verdict = "dirty";
         else {
           row.bytes = dirBytes(worker.cwd) ?? 0;
-          if (!apply) row.verdict = "removable";
-          else {
+          if (apply) {
             const removed = spawnSync("git", ["worktree", "remove", worker.cwd], { cwd: config.root, encoding: "utf8" });
             if (removed.status === 0) row.verdict = "removed";
             else {
               row.verdict = "remove-failed";
               row.detail = (removed.stderr || "").trim().split(/\r?\n/)[0];
             }
+          } else {
+            row.verdict = "removable";
           }
         }
       }
@@ -1608,6 +1741,7 @@ function usage() {
   --force             resend a wake that was already sent (submit/wake)
   --wake-any          wake even when STATUS is VERIFYING
   --no-wake           write/validate the report but do not wake
+  --no-stamp          do not re-stamp fleet.json's dispatcher (worker-side sleep handoff)
 
   exit: 0 ok · 1 failed · 2 watch timeout · 3 pi-web unreachable · 64 usage`);
 }

@@ -285,6 +285,32 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 - 换法：`fleet new w02b --cwd <原来的 worktree 路径> --force`——同 worktree、同分支、新上下文，旧会话留在侧栏；
 - 下一单不相关（不同模块、不同技术栈）时不要复用，直接新建工人。
 
+## 睡眠交接：`SLEEP-OK` / `SLEEP-DONE`
+
+装了 `harness/sleep/` 扩展时，上下文到预算可以把记忆整理和换会话一起做。fleet 只负责两个文件，模型仍然只提议、不自动 apply。
+
+**worker**：写完 `REPORT.md`，先 `submit --no-wake`（不叫醒调度），成功后 fleet 会自动写 `<state-dir>/<name>/SLEEP-OK`：
+
+```bash
+node $S submit --report <主仓>/.fleet/<run>/<name>/REPORT.md --no-wake
+```
+
+然后在 pi 会话里 `/sleep auto`（扩展读到 `SLEEP-OK` 才换会话；没有就 defer）。手工等价路径是 `/sleep switch run=<run> state-dir=<abs> role=worker name=<name> goal="..." manual=1`。
+
+`STATUS: VERIFYING` 不写 `SLEEP-OK`：还没验完，别睡。普通 `submit` 不写。
+
+**director**：`fleet gate` 在所有 worker 没有待读报告、没有 in-flight 工作、没有未处理 slot 时写 `<state-dir>/SLEEP-OK`；任一条件不成立就删掉旧 gate。它同时是 Stop hook，所以每回合结束前都会刷新：
+
+```bash
+node $S gate
+```
+
+然后在 pi 会话里 `/sleep auto`。
+
+**旧会话拦截**：`/sleep switch` 会写 `SLEEP-DONE`（旧 sessionId → 新 sessionId），然后 `fleet send`/`dispatch`/`submit`/`wake` 对旧 id 直接拒绝，直到 `fleet-adopt` 把 registry 指向新会话并清掉 marker。`fleet new <name> --force` 会清 worker 的 `SLEEP-OK`/`SLEEP-DONE`；`fleet new <name> --force --no-stamp` 是绕过 `stampDispatcher` 的备用重登记路径。换会话在 pi-web 走 `/api/agent/new` + `fleet-adopt` + kickoff，在交互 TUI 才用 `ctx.newSession`。
+
+**判据**：没有 `SLEEP-OK` 只 defer，不切会话；自动每天最多 1 次（手动 `--prepare` 也算当天一次）；`apply` 仍然要人写审批文件。配置、marker 命令和 19 条离线断言 + 12 条 pi-web helper 断言的说明在 `harness/sleep/README.md`。
+
 ## 磁盘：一棵树多大，什么时候回收
 
 **每棵 worktree 是完整 checkout，不是指针。** 实测（一个 Godot 游戏仓，2026-12-03）：git 跟踪 384 MB，其中 348 MB 是 `production/qa/evidence` 的测试证据；再加各树自己生成的 `build/maps` 120–240 MB、导出 exe 105 MB，一棵没清的树能到 650 MB。42 棵 = 12 GB。
