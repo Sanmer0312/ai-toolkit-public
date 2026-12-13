@@ -284,14 +284,14 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 | 时机 | 信号 | 动作 | 执行者 |
 |---|---|---|---|
 | 派下一单前 | 任务数 ≥ 3 或 `status --context` ctx > 60% | `fleet new <name>b --cwd <tree> --force`，不派旧会话 | 调度（人工） |
-| 任务交回执后 | 2 次 compaction + `SLEEP-OK` | 扩展自动 `/sleep auto` → 换会话 | 扩展（自动，仅加载了扩展的会话） |
+| 任务交回执后 | 2 次 compaction + `SLEEP-OK` | 扩展自动 `/sleep auto` → 换会话 | 扩展（自动；用户级已加载） |
 | 两者相遇 | `fleet send` 会删掉 worker 的 `SLEEP-OK` | 派活优先，自动睡眠 defer | 代码已保证 |
 
 三个容易混的点：
 
 1. **两个信号量的是不同东西。** `compactions` 是累计历史压力（这个会话被压过几次），`contextPercent` 是当前容量（现在装了多少）。不能互相替代，也不要把「3 单 / 60%」和「2 次 compaction」合并成一个条件——前者是调度看的手工判据，后者是扩展读的自动触发。
 2. **不管触发信号是哪个，换会话走同一个交接流程。** 手动 `/sleep switch` 与自动 `/sleep auto` 都调 `performSwitch`：HANDOFF + `fleet-adopt` + `SLEEP-DONE` 退役旧会话，不是两套流程；`fleet new --force` 是唯一不走交接的手工换上下文路径。契约见 `C:\Users\25082\Documents\ai-toolkit\experiments\蜂群工作架构和harness自优化\fleet-experiment-2026-12-13\INTERFACE.md` §5–§7。
-3. **工人侧扩展未生效（待部署）。** 工人在 `ai-toolkit-worktrees/<name>`，那里没有 `.pi/settings.json`——该文件未入库，`fleet new` 的 worktree 是 git checkout，不会带未跟踪文件——所以工人会话没有加载 sleep 扩展。**2 次 compaction 的自动睡眠目前只在 director 生效**；工人侧要用 `/sleep auto`，先在该 worktree 的 `.pi/settings.json` 里手工加扩展。这条能力标「未生效 / 待部署」，不要当成已验证。
+3. **工人侧扩展已随用户级注册加载（实测待补）。** 2026-12-13 起 sleep 扩展注册在 `~/.pi/agent/settings.json`，用户级对所有会话生效；pi-web 不认项目级 `.pi/settings.json`，所以不再依赖 worktree 里的文件。工人会话现在也会加载扩展，2 次 compaction 的自动睡眠在代码上对工人可用；但还没有在真实工人会话里跑过完整链，标「已加载 / 未实测」。
 
 其余复用判断：下一单不相关（不同模块、不同技术栈）时不要复用，直接新建工人。换会话不等于换树：用 `--cwd <原 worktree>`，不要 `--worktree` 新建一棵。
 
@@ -305,7 +305,7 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 node $S submit --report <主仓>/.fleet/<run>/<name>/REPORT.md --no-wake
 ```
 
-然后在 pi 会话里 `/sleep auto`（扩展读到 `SLEEP-OK` 才换会话；没有就 defer；扩展需已在该会话加载——工人侧当前未生效，见「工人复用与上下文预算」的决策表）。手工等价路径是 `/sleep switch run=<run> state-dir=<abs> role=worker name=<name> goal="..." manual=1`。
+然后在 pi 会话里 `/sleep auto`（扩展读到 `SLEEP-OK` 才换会话；没有就 defer；扩展需已在该会话加载——已随用户级注册加载，工人侧实测待补，见「工人复用与上下文预算」的决策表）。手工等价路径是 `/sleep switch run=<run> state-dir=<abs> role=worker name=<name> goal="..." manual=1`。
 
 `STATUS: VERIFYING` 不写 `SLEEP-OK`：还没验完，别睡。普通 `submit` 不写。
 

@@ -1877,6 +1877,31 @@ function cmdGate(config, registry, flags) {
   return EXIT.FAIL;
 }
 
+/** A switch adopts the new session before its JSONL exists (pi-web creates the
+ *  file when the kickoff starts the turn), so the registry can hold `""`.
+ *  Resolve it by id here; the post-kickoff adopt persists it when it can. */
+function findSessionFileById(sessionId) {
+  if (!sessionId) return "";
+  const root = join(homedir(), ".pi", "agent", "sessions");
+  if (!existsSync(root)) return "";
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile() && entry.name.endsWith(`_${sessionId}.jsonl`)) return full;
+    }
+  }
+  return "";
+}
+
 async function cmdStatus(config, registry, flags) {
   const { running, awaiting } = await runningSet(config);
   const jobs = longrunJobs();
@@ -1912,10 +1937,13 @@ async function cmdStatus(config, registry, flags) {
   const runState = readRunState(config);
   const dispatcherSessionId = registry.dispatcher?.sessionId || "";
   const dispatcherState = dispatcherSessionId ? sessionState(running, awaiting, dispatcherSessionId) : null;
+  const storedSessionFile = String(registry.dispatcher?.sessionFile || "");
+  const dispatcherSessionFile = storedSessionFile && existsSync(storedSessionFile)
+    ? storedSessionFile
+    : findSessionFileById(dispatcherSessionId) || storedSessionFile;
   const lastTurnAt = (() => {
-    const file = String(registry.dispatcher?.sessionFile || "");
-    if (!file || !existsSync(file)) return null;
-    try { return new Date(statSync(file).mtimeMs).toISOString(); } catch { return null; }
+    if (!dispatcherSessionFile || !existsSync(dispatcherSessionFile)) return null;
+    try { return new Date(statSync(dispatcherSessionFile).mtimeMs).toISOString(); } catch { return null; }
   })();
 
   if (flags.json) {
@@ -1925,7 +1953,7 @@ async function cmdStatus(config, registry, flags) {
       dispatcher: {
         id: dispatcherIdOf(registry.dispatcher),
         sessionId: registry.dispatcher?.sessionId || "",
-        sessionFile: registry.dispatcher?.sessionFile || "",
+        sessionFile: dispatcherSessionFile,
         previousSessions: previousSessionsOf(registry.dispatcher),
       },
       dispatcherState,
