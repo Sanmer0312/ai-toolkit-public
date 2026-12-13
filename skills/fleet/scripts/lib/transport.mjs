@@ -163,18 +163,41 @@ function readRegistry(config) {
 
 function writeRegistry(config, registry) {
   mkdirSync(config.stateDir, { recursive: true });
-  writeFileSync(config.registryPath, `${JSON.stringify(registry, null, 2)}\n`, "utf8");
+  // tmp + rename: a reader (a hook, another session) must never see half a
+  // registry, and the handoff path rewrites this file while turns are running.
+  const tmp = `${config.registryPath}.tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify(registry, null, 2)}\n`, "utf8");
+  renameSync(tmp, config.registryPath);
   ensureGitignore(config);
 }
 
 /** Remember which session owns this run. The Stop hook uses it to decide whether
  *  THIS session is the dispatcher — a worker's worktree carries a stale `.fleet/`
- *  snapshot, and a worker must never be gated by its own run's mail. */
+ *  snapshot, and a worker must never be gated by its own run's mail.
+ *
+ *  A new dispatcher session inherits the old one's past addresses instead of
+ *  overwriting them: a bg job started by the previous session is still running,
+ *  and `status --json` has to be able to call it an orphan. */
 function stampDispatcher(registry) {
   const sessionId = String(process.env.PI_SESSION_ID || "");
   if (!sessionId) return registry;
   const sessionFile = String(process.env.PI_SESSION_FILE || "");
-  return { ...registry, dispatcher: { sessionId, sessionFile, at: new Date().toISOString() } };
+  const previous = registry.dispatcher ?? {};
+  const at = new Date().toISOString();
+  const previousSessions = String(previous.sessionId || "") && String(previous.sessionId) !== sessionId
+    ? rememberPreviousSession(previous, previous, { at, nextSessionId: sessionId })
+    : previousSessionsOf(previous);
+  return {
+    ...registry,
+    dispatcher: {
+      ...previous,
+      id: previous.id || "director",
+      sessionId,
+      sessionFile,
+      at,
+      previousSessions,
+    },
+  };
 }
 
 function readSleepMarker(file) {
@@ -275,10 +298,70 @@ function ensureGitignore(config) {
   if (!existsSync(local)) writeFileSync(local, "fleet.json\n", "utf8");
 }
 
-function findWorker(registry, name) {
-  const worker = registry.workers.find((entry) => entry.name === name);
+// ---------------------------------------------------------------- identity
+
+/** A worker's address is its `id`; `name` is what the directory and the CLI have
+ *  always used. Registries written before ids existed must keep working, so the
+ *  fallback is the whole compatibility story: id || name. */
+export function workerId(entry) {
+  return String(entry?.id || entry?.name || "");
+}
+
+export function dispatcherIdOf(dispatcher) {
+  return String(dispatcher?.id || "director");
+}
+
+export const PREVIOUS_SESSIONS_MAX = 5;
+
+/** Past addresses, newest first, deduped, capped. An entry without a sessionId
+ *  is a half-written record, not an address. */
+export function previousSessionsOf(entry) {
+  const list = Array.isArray(entry?.previousSessions) ? entry.previousSessions : [];
+  const out = [];
+  for (const item of list) {
+    const sessionId = String(item?.sessionId || "").trim();
+    if (!sessionId || out.some((known) => known.sessionId === sessionId)) continue;
+    out.push({
+      sessionId,
+      sessionFile: String(item?.sessionFile || ""),
+      adoptedAt: String(item?.adoptedAt || ""),
+    });
+    if (out.length >= PREVIOUS_SESSIONS_MAX) break;
+  }
+  return out;
+}
+
+/** Push one past session address onto `entry`. Used by `fleet new --force`, the
+ *  dispatcher stamp and fleet-adopt, so all three agree on order and cap. The
+ *  session the entry is about to point at (`nextSessionId`) never stays in the
+ *  list, and a repeated adopt cannot grow it. */
+export function rememberPreviousSession(entry, past = {}, { at = new Date().toISOString(), nextSessionId = "" } = {}) {
+  const sessionId = String(past?.sessionId || "").trim();
+  const kept = previousSessionsOf(entry)
+    .filter((known) => known.sessionId !== sessionId && known.sessionId !== nextSessionId);
+  if (!sessionId) return kept;
+  return [{
+    sessionId,
+    sessionFile: String(past.sessionFile || ""),
+    adoptedAt: at,
+  }, ...kept].slice(0, PREVIOUS_SESSIONS_MAX);
+}
+
+/** The one lookup every worker command uses: id first, then name. Returns null
+ *  so the caller can decide the message; `findWorker` is the failing wrapper. */
+export function resolveWorker(registry, key) {
+  const wanted = String(key ?? "").trim();
+  if (!wanted) return null;
+  const workers = Array.isArray(registry?.workers) ? registry.workers : [];
+  const byId = workers.find((entry) => entry.id !== undefined && entry.id !== null && String(entry.id) === wanted);
+  if (byId) return byId;
+  return workers.find((entry) => String(entry.name || "") === wanted) || null;
+}
+
+function findWorker(registry, key) {
+  const worker = resolveWorker(registry, key);
   if (!worker) {
-    fail(`unknown worker "${name}". Registered: ${registry.workers.map((w) => w.name).join(", ") || "(none)"}`);
+    fail(`unknown worker "${key}". Registered: ${registry.workers.map((w) => w.name).join(", ") || "(none)"}`);
   }
   return worker;
 }
@@ -470,16 +553,69 @@ function longrunJobs(dir = process.env.PI_LONGRUN_JOBS || LONGRUN_JOBS) {
   return jobs;
 }
 
+/** Every session id a worker answers to: the current one, then the addresses it
+ *  held before a sleep. Empty values are dropped; the current id stays first. */
+export function sessionIdsOf(entry) {
+  const ids = [];
+  const push = (value) => {
+    const id = String(value || "").trim();
+    if (id && !ids.includes(id)) ids.push(id);
+  };
+  push(entry?.sessionId);
+  for (const past of previousSessionsOf(entry)) push(past.sessionId);
+  return ids;
+}
+
+function jobId(job) {
+  return String(job?.id || job?.name || "?");
+}
+
+/** Running jobs that belong to a session this entry no longer runs on. A job
+ *  whose sessionFile names the CURRENT session is never an orphan, even if an
+ *  old id happens to be a substring of it. */
+export function orphanJobsOf(entry, jobs) {
+  const current = String(entry?.sessionId || "").trim();
+  const past = sessionIdsOf(entry).filter((id) => id !== current);
+  if (past.length === 0) return [];
+  const out = [];
+  for (const job of jobs) {
+    const file = String(job?.sessionFile || "");
+    if (!file) continue;
+    if (current && file.includes(current)) continue;
+    const sessionId = past.find((id) => file.includes(id));
+    if (sessionId) out.push({ sessionId, job });
+  }
+  return out;
+}
+
+/** §4 of the interface: workers first, then the director's past addresses. */
+export function collectOrphans(registry, jobs) {
+  const orphans = [];
+  if (registry.dispatcher) {
+    for (const { sessionId, job } of orphanJobsOf(registry.dispatcher, jobs)) {
+      orphans.push({ role: "director", name: "director", sessionId, jobId: jobId(job) });
+    }
+  }
+  for (const worker of registry.workers) {
+    for (const { sessionId, job } of orphanJobsOf(worker, jobs)) {
+      orphans.push({ role: "worker", name: worker.name, sessionId, jobId: jobId(job) });
+    }
+  }
+  return orphans;
+}
+
 /** Which running jobs belong to this worker. The session file is authoritative
  *  (pi-longrun records the owner). The worktree path is the fallback for records
  *  written before that field existed — but only when the record has no session,
- *  otherwise the dispatcher's own jobs in a shared root would be attributed. */
-function runningJobsFor(worker, jobs) {
-  const sessionId = String(worker.sessionId || "");
+ *  otherwise the dispatcher's own jobs in a shared root would be attributed.
+ *  A worker adopted to a new session keeps owning the jobs its old session
+ *  started: they are still running in the same worktree. */
+export function runningJobsFor(worker, jobs) {
+  const sessionIds = sessionIdsOf(worker);
   const cwd = worker.cwd ? resolve(worker.cwd).toLowerCase() : "";
   return jobs.filter((job) => {
     const file = String(job.sessionFile || "");
-    if (file) return Boolean(sessionId) && file.includes(sessionId);
+    if (file) return sessionIds.some((id) => file.includes(id));
     return Boolean(cwd) && job.cwd && resolve(job.cwd).toLowerCase() === cwd;
   });
 }
@@ -585,8 +721,17 @@ function readyRow(config, worker, base, jobs) {
   const add = (level, text) => checks.push({ level, text });
 
   const inFlight = runningJobsFor(worker, jobs);
-  if (inFlight.length) add("FAIL", `background job ${inFlight.map((job) => job.id).join(", ")} still running`);
-  else add("OK", "no running background job");
+  // A job the previous session started is still this worker's job (it blocks a
+  // merge), but its id in a wake/ready report has to say where it came from —
+  // otherwise "job x still running" points at a session nobody can steer.
+  const orphans = orphanJobsOf(worker, jobs);
+  const orphanSet = new Set(orphans.map((entry) => entry.job));
+  const live = inFlight.filter((job) => !orphanSet.has(job));
+  if (live.length) add("FAIL", `background job ${live.map(jobId).join(", ")} still running`);
+  else if (orphans.length === 0) add("OK", "no running background job");
+  for (const { sessionId, job } of orphans) {
+    add("FAIL", `orphan: ${jobId(job)} from previous session ${sessionId}`);
+  }
 
   const changes = worktreeChanges(worker.cwd);
   if (changes === null) add("FAIL", `cannot read git status in ${worker.cwd}`);
@@ -650,6 +795,7 @@ async function cmdReady(config, registry, name, flags) {
     console.log(JSON.stringify({
       base,
       workers: rows.map((row) => ({
+        id: workerId(row.worker),
         name: row.worker.name,
         cwd: row.worker.cwd,
         branch: row.branch,
@@ -867,8 +1013,11 @@ function resolveTarget(config, name, flags) {
 
 async function cmdNew(config, registry, workerName, flags, { thenPrompt } = {}) {
   if (!workerName) fail("usage: fleet new <name> --cwd <path> [--worktree <branch>] [--base <ref>]");
-  const name = assertName(workerName, "worker name");
-  const known = registry.workers.find((entry) => entry.name === name);
+  const key = assertName(workerName, "worker name");
+  const known = resolveWorker(registry, key);
+  // An id may be a different string from the name; the name is what the
+  // directory, the worktree and every protocol file are keyed by.
+  const name = known ? known.name : key;
   if (known && !flags.force) {
     if (thenPrompt) {
       // `dispatch` on an already-registered worker means "send this to it".
@@ -905,12 +1054,23 @@ async function cmdNew(config, registry, workerName, flags, { thenPrompt } = {}) 
   if (!sessionId) fail(`no sessionId in reply: ${JSON.stringify(payload).slice(0, 300)}`);
 
   const entry = {
+    id: known?.id || name,
     name,
     sessionId,
     cwd,
     createdAt: new Date().toISOString(),
   };
   if (branch) entry.branch = branch;
+  // --force is a context reset, not a new worker: the old sessions stay
+  // addressable, or their background jobs become jobs nobody owns.
+  if (known) {
+    const previousSessions = rememberPreviousSession(
+      known,
+      { sessionId: known.sessionId, sessionFile: known.sessionFile },
+      { at: entry.createdAt, nextSessionId: sessionId },
+    );
+    if (previousSessions.length) entry.previousSessions = previousSessions;
+  }
   const workers = registry.workers.filter((w) => w.name !== name).concat(entry);
   if (config.dryRun) {
     console.log(`[dry-run] would register ${name} in ${config.registryPath}`);
@@ -981,8 +1141,9 @@ function recordSchedulerDispatch(config, workerName, planTaskId, { base }) {
   console.log(`fleet: scheduler ${planTaskId} -> dispatched (worker=${workerName}, base=${String(base ?? "?").slice(0, 10)})`);
 }
 
-async function cmdSend(config, registry, name, flags, type = "prompt") {
-  const worker = findWorker(registry, name);
+async function cmdSend(config, registry, key, flags, type = "prompt") {
+  const worker = findWorker(registry, key);
+  const name = worker.name;
   assertWorkerNotSlept(config, name, worker.sessionId);
   const message = readMessage(flags);
   // A prompt starts a new task and gets a new id; steer/follow-up keep the one
@@ -1023,20 +1184,20 @@ async function cmdSend(config, registry, name, flags, type = "prompt") {
   }
 }
 
-async function cmdAbort(config, registry, name) {
-  const worker = findWorker(registry, name);
+async function cmdAbort(config, registry, key) {
+  const worker = findWorker(registry, key);
   await api(config, "POST", `/api/agent/${worker.sessionId}`, { type: "abort" });
-  console.log(`fleet: ${name} abort sent`);
+  console.log(`fleet: ${worker.name} abort sent`);
 }
 
 /** "I read this report and acted on it." Without it the gate could never tell an
  *  unread report from one that was merged an hour ago, and would block forever. */
-function cmdAck(config, registry, name) {
-  findWorker(registry, name);
+function cmdAck(config, registry, key) {
+  const worker = findWorker(registry, key);
   const at = new Date().toISOString();
-  const workers = registry.workers.map((w) => (w.name === name ? { ...w, ackedAt: at } : w));
+  const workers = registry.workers.map((w) => (w.name === worker.name ? { ...w, ackedAt: at } : w));
   writeRegistry(config, stampDispatcher({ ...registry, workers }));
-  console.log(`fleet: ${name} acked at ${localStamp()} — its current report no longer gates a stop`);
+  console.log(`fleet: ${worker.name} acked at ${localStamp()} — its current report no longer gates a stop`);
 }
 
 // ---------------------------------------------------------------- receipts (submit / wake)
@@ -1190,7 +1351,6 @@ function resolveReceipt(config, name, flags) {
     }
     const stateDir = dirname(dirname(report));
     const derived = basename(dirname(report));
-    if (name && name !== derived) fail(`--report belongs to ${derived}, not ${name}`);
     return {
       config: {
         ...config,
@@ -1200,21 +1360,31 @@ function resolveReceipt(config, name, flags) {
         run: basename(stateDir),
         runSource: "--report",
       },
+      // The path names the worker; a positional argument may name its id.
+      requestedName: name || null,
       name: derived,
       report,
     };
   }
   if (!name) fail("usage: fleet submit <name> [--report <abs REPORT.md>]  (or --report alone)");
-  const clean = assertName(name, "worker name");
-  return { config, name: clean, report: join(config.workersDir, clean, "REPORT.md") };
+  const requestedName = assertName(name, "worker name");
+  // `fleet submit w1` must find the report of the worker whose id is w1 even
+  // when its directory is named something else.
+  const worker = findWorker(readRegistry(config), requestedName);
+  const clean = assertName(worker.name, "worker name");
+  return { config, requestedName, name: clean, report: join(config.workersDir, clean, "REPORT.md") };
 }
 
 function receiptWorker(target, flags) {
   const registry = readRegistry(target.config);
-  const worker = registry.workers.find((entry) => entry.name === target.name);
+  const key = target.requestedName || target.name;
+  const worker = resolveWorker(registry, key);
   if (!worker) {
-    fail(`${target.name} is not registered in ${target.config.registryPath}. ` +
+    fail(`${key} is not registered in ${target.config.registryPath}. ` +
       "This is usually a worktree's stale .fleet snapshot — use the absolute REPORT path from TASK.md.");
+  }
+  if (worker.name !== target.name) {
+    fail(`${key} is ${worker.name}, but --report belongs to ${target.name} — pass the matching worker.`);
   }
   if (typeof flags.report === "string" && !registry.dispatcher?.sessionId && !flags["no-wake"]) {
     fail(`no dispatcher recorded in ${target.config.registryPath} — this is probably a worktree snapshot.\n` +
@@ -1228,7 +1398,7 @@ function receiptWorker(target, flags) {
 async function cmdSubmit(config, name, flags) {
   const target = resolveReceipt(config, name, flags);
   const { registry, worker } = receiptWorker(target, flags);
-  assertWorkerNotSlept(target.config, target.name, worker.sessionId);
+  assertWorkerNotSlept(target.config, worker.name, worker.sessionId);
 
   let text;
   if (typeof flags.from === "string") {
@@ -1362,6 +1532,7 @@ async function cmdStatus(config, registry, flags) {
     const report = reportInfo(config, worker.name);
     const inFlight = runningJobsFor(worker, jobs);
     const row = {
+      id: workerId(worker),
       name: worker.name,
       sessionId: worker.sessionId,
       cwd: worker.cwd,
@@ -1383,12 +1554,22 @@ async function cmdStatus(config, registry, flags) {
   const slots = recentSlots(config, 40);
   const unhandled = unhandledSlots(registry, slots);
   const watch = armedWatch(jobs);
+  const orphans = collectOrphans(registry, jobs);
+  const handoff = handoffPendingPath(config);
 
   if (flags.json) {
     console.log(JSON.stringify({
       run: config.run,
       stateDir: config.stateDir,
+      dispatcher: {
+        id: dispatcherIdOf(registry.dispatcher),
+        sessionId: registry.dispatcher?.sessionId || "",
+        sessionFile: registry.dispatcher?.sessionFile || "",
+        previousSessions: previousSessionsOf(registry.dispatcher),
+      },
       workers: rows,
+      orphans,
+      handoffPending: handoff,
       watchArmed: watch ? { id: watch.id, startedAt: watch.startedAt } : null,
       unhandledSlots: unhandled,
       serverNow: Date.now(),
@@ -1396,6 +1577,11 @@ async function cmdStatus(config, registry, flags) {
     return;
   }
   console.log(`fleet: run=${config.run} (${config.runSource})  ${config.stateDir}`);
+  // Both lines sit at the top on purpose: a pending handoff means the registry
+  // may point at a session that never took over, and an orphan means a job is
+  // running under an address nobody will ever steer again.
+  if (handoff) console.log(`HANDOFF pending: ${handoff}`);
+  if (orphans.length) console.log(`orphans: ${orphans.length}`);
   const dispatcherId = registry.dispatcher?.sessionId;
   console.log(`fleet: dispatcher=${dispatcherId ? `${dispatcherId.slice(0, 8)}… (submit wakes this session)` : "(none — run fleet init/dispatch/ack from the dispatcher session)"}`);
   if (rows.length === 0) {
@@ -1559,8 +1745,9 @@ async function cmdWatch(config, registry, flags) {
   }
 }
 
-function cmdReport(config, registry, name, flags) {
-  const worker = name ? findWorker(registry, name) : null;
+function cmdReport(config, registry, key, flags) {
+  const worker = key ? findWorker(registry, key) : null;
+  const name = worker ? worker.name : key;
   const path = typeof flags.path === "string" ? resolve(config.root, flags.path)
     : join(config.workersDir, name, "REPORT.md");
   if (!existsSync(path)) {
@@ -1625,11 +1812,19 @@ function cmdList(config, registry) {
   }
 }
 
-function cmdForget(config, registry, name) {
-  findWorker(registry, name);
-  writeRegistry(config, { ...registry, workers: registry.workers.filter((w) => w.name !== name) });
-  console.log(`fleet: ${name} removed from the registry (its pi session is untouched)`);
-  console.log(`fleet: its directory is still at ${join(config.workersDir, name)}; the worktree is untouched too`);
+/** §6: `<stateDir>/HANDOFF.pending` is written by the sleep extension when a
+ *  session switch fails to hand off. Its contents are not needed here — its
+ *  existence already means the registry may lie about who is driving. */
+function handoffPendingPath(config) {
+  const file = join(config.stateDir, "HANDOFF.pending");
+  return existsSync(file) ? file : null;
+}
+
+function cmdForget(config, registry, key) {
+  const worker = findWorker(registry, key);
+  writeRegistry(config, { ...registry, workers: registry.workers.filter((w) => w.name !== worker.name) });
+  console.log(`fleet: ${worker.name} removed from the registry (its pi session is untouched)`);
+  console.log(`fleet: its directory is still at ${join(config.workersDir, worker.name)}; the worktree is untouched too`);
   console.log("fleet: to reclaim disk, run `fleet gc` (dry run) then `fleet gc --apply`.");
 }
 
