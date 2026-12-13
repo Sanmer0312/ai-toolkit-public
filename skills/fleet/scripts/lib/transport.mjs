@@ -664,25 +664,39 @@ function slotLogPath(config) {
   return join(config.stateDir, "slots.log");
 }
 
-function logSlot(config, event, worker, detail) {
+/** One ledger row. Columns 1–4 predate task ids ("2026-12-13T06:43:36.115Z\tSLOT_FREE\tw2\tREPORT: DONE");
+ *  column 5 names the task the slot is about and is absent on those older lines.
+ *  Both shapes must stay readable — the ledger is append-only, so a shape change
+ *  without a parser that accepts both would silently drop history. */
+export function formatSlotLine(at, event, worker, detail, taskId = null) {
+  const clean = (value) => String(value ?? "").replace(/[\t\r\n]+/g, " ");
+  const base = `${clean(at)}\t${clean(event)}\t${clean(worker)}\t${clean(detail)}`;
+  return taskId ? `${base}\t${clean(taskId)}` : base;
+}
+
+export function parseSlotLine(line) {
+  const [at, event, worker, detail = "", taskId = ""] = String(line).split("\t");
+  return { at, event, worker, detail, taskId: taskId || null };
+}
+
+/** `taskId` is the dispatch this slot is about (the report's FOR: when there is
+ *  one). It is what lets `ack` close a slot it never saw — see unhandledSlots. */
+export function logSlot(config, event, worker, detail, taskId = null) {
   if (config.dryRun) return;
   try {
     mkdirSync(config.stateDir, { recursive: true });
-    appendFileSync(slotLogPath(config), `${new Date().toISOString()}\t${event}\t${worker}\t${detail}\n`, "utf8");
+    appendFileSync(slotLogPath(config), `${formatSlotLine(new Date().toISOString(), event, worker, detail, taskId)}\n`, "utf8");
   } catch {
     // A ledger that cannot be written must not stop the slot from being reported.
   }
 }
 
-function recentSlots(config, limit = 20) {
+export function recentSlots(config, limit = 20) {
   const path = slotLogPath(config);
   if (!existsSync(path)) return [];
   try {
     return readFileSync(path, "utf8").split(/\r?\n/).filter(Boolean).slice(-limit)
-      .map((line) => {
-        const [at, event, worker, detail = ""] = line.split("\t");
-        return { at, event, worker, detail };
-      });
+      .map((line) => parseSlotLine(line));
   } catch {
     return [];
   }
@@ -699,12 +713,58 @@ function armedWatch(jobs) {
     && String(job.sessionFile || "").includes(sessionId)) || null;
 }
 
-/** Slot events that arrived after the last dispatch to that worker: the wake
- *  fired and nothing consumed it. */
-function unhandledSlots(registry, slots) {
+/** Task ids this worker has already acked. `ackedTaskId` is the newest one and
+ *  `ackedTaskIds` keeps a short history behind it: a slot line can name an older
+ *  task (a watch that started before the next dispatch logs the previous
+ *  report's FOR:), and a single scalar would lose that closure the moment a
+ *  second task is acked. Both fields are optional — a registry written before
+ *  they existed yields an empty set and falls back to `lastSentAt`. */
+export function ackedTasks(worker) {
+  const history = Array.isArray(worker?.ackedTaskIds) ? worker.ackedTaskIds : [];
+  const latest = worker?.ackedTaskId ? [worker.ackedTaskId] : [];
+  return new Set([...latest, ...history].filter(Boolean));
+}
+
+/** How far back the ack cursor remembers. A dispatcher acks at most one task per
+ *  round per worker, and `recentSlots` only looks at the last 40 events, so ten
+ *  is more than one window of history. */
+export const ACKED_TASK_IDS_MAX = 10;
+
+export function withAck(worker, at = new Date().toISOString()) {
+  const taskId = String(worker?.taskId || "");
+  if (!taskId) return { ...worker, ackedAt: at };
+  const history = [...ackedTasks(worker)].filter((id) => id !== taskId);
+  return {
+    ...worker,
+    ackedAt: at,
+    ackedTaskId: taskId,
+    ackedTaskIds: [taskId, ...history].slice(0, ACKED_TASK_IDS_MAX),
+  };
+}
+
+/** Slot events that arrived after the last dispatch to that worker and that no
+ *  ack has consumed: the wake fired and nothing acted on it.
+ *
+ *  A timestamp alone cannot decide this. `ack` is "I read that report", but
+ *  until 2026-12-13 it only stamped `ackedAt`, so a slot produced before the ack
+ *  stayed "newer than the last dispatch" forever and `fleet gate` could never
+ *  publish SLEEP-OK — measured on run sleep-identity: slots 06:50:36 (w2) and
+ *  06:54:13 (w1) were both acked (06:49:56 / 06:54:40) and still counted, so the
+ *  director could not sleep while every worker was quiet.
+ *
+ *  The closure is the task id, not the clock: the slot names the dispatch it is
+ *  about, the ack names the dispatch it closed, and a match means "handled" —
+ *  whichever side of the ack the slot was appended on. Both orders are real:
+ *  w1 slot 06:46:16 -> ack 06:47:06, and w2 submit 06:40:28 -> ack 06:42:01 ->
+ *  slot 06:43:36. The ack keeps a short history (see ackedTasks) because a stale
+ *  watch can log the previous task's report after the next dispatch. Lines
+ *  without a task id (every line written before this) fall back to the old
+ *  `lastSentAt` comparison, so an existing ledger keeps working. */
+export function unhandledSlots(registry, slots) {
   return slots.filter((slot) => {
-    const worker = registry.workers.find((entry) => entry.name === slot.worker);
+    const worker = (registry.workers || []).find((entry) => entry.name === slot.worker);
     if (!worker) return false;
+    if (slot.taskId && ackedTasks(worker).has(slot.taskId)) return false;
     const sentAt = Date.parse(worker.lastSentAt || "");
     return !Number.isFinite(sentAt) || Date.parse(slot.at) > sentAt;
   });
@@ -1194,8 +1254,10 @@ async function cmdAbort(config, registry, key) {
  *  unread report from one that was merged an hour ago, and would block forever. */
 function cmdAck(config, registry, key) {
   const worker = findWorker(registry, key);
-  const at = new Date().toISOString();
-  const workers = registry.workers.map((w) => (w.name === worker.name ? { ...w, ackedAt: at } : w));
+  // `ackedTaskId`/`ackedTaskIds` are the cursor the slot ledger is closed
+  // against; see withAck. Optional on purpose: a registry written before these
+  // fields existed has neither, and unhandledSlots falls back to lastSentAt.
+  const workers = registry.workers.map((w) => (w.name === worker.name ? withAck(w) : w));
   writeRegistry(config, stampDispatcher({ ...registry, workers }));
   console.log(`fleet: ${worker.name} acked at ${localStamp()} — its current report no longer gates a stop`);
 }
@@ -1707,11 +1769,15 @@ async function cmdWatch(config, registry, flags) {
         const more = changes.changed.length > 3 ? ` … (+${changes.changed.length - 3})` : "";
         console.log(`[fleet] SLOT_DIRTY ${reported.worker.name} —${label}; ${changes.changed.length} uncommitted path(s): ${sample}${more}`);
         console.log("[fleet] it stopped writing but did not commit; make it commit — never `git add -A` in its worktree. `fleet ready` will refuse.");
-        logSlot(config, "SLOT_DIRTY", reported.worker.name, `${changes.changed.length} uncommitted${label}`);
+        // The report's FOR: is what this slot is about; the registry's taskId is
+        // only the latest dispatch (a report can legitimately answer an older one).
+        logSlot(config, "SLOT_DIRTY", reported.worker.name, `${changes.changed.length} uncommitted${label}`,
+          reported.report.forTask || reported.worker.taskId || null);
         return EXIT.OK;
       }
       console.log(`[fleet] SLOT_FREE ${reported.worker.name} —${label}; read its REPORT.md, then dispatch the next task`);
-      logSlot(config, "SLOT_FREE", reported.worker.name, label.trim());
+      logSlot(config, "SLOT_FREE", reported.worker.name, label.trim(),
+        reported.report.forTask || reported.worker.taskId || null);
       return EXIT.OK;
     }
 
