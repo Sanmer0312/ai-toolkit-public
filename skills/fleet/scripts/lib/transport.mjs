@@ -1847,7 +1847,10 @@ function cmdGate(config, registry, flags) {
   if (!config.dryRun && isDispatcherSession(registry)) {
     // Every dispatcher turn leaves a heartbeat on disk: a watchdog can tell
     // "the dispatcher is turning" from "it stopped" without reading the chat.
-    writeTurnHeartbeat(config, { registry, blockers, unhandled: unhandled.length, runState: stateName });
+    // Telemetry must never fail a turn — same rule as the slot ledger.
+    try {
+      writeTurnHeartbeat(config, { registry, blockers, unhandled: unhandled.length, runState: stateName });
+    } catch { /* a heartbeat that cannot be written is not a gate failure */ }
     const sleepOk = join(config.stateDir, "SLEEP-OK");
     if (stateName === "done") {
       // A finished run must not look sleepable: SLEEP-OK means "the dispatcher
