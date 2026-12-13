@@ -37,6 +37,7 @@ const RESERVED = new Set(["fleet.json", "RUN", ".gitignore"]);
 const COMMANDS = new Set([
   "init", "run", "new", "send", "steer", "follow-up", "abort", "dispatch",
   "status", "watch", "ready", "gate", "ack", "report", "submit", "wake", "list", "forget", "gc", "help",
+  "wait", "resume", "done",
 ]);
 
 function parseArgv(argv) {
@@ -770,6 +771,224 @@ export function unhandledSlots(registry, slots) {
   });
 }
 
+// ---------------------------------------------------------------- run state
+
+/** One file per run says whether the run is working, waiting on a human, or
+ *  finished. Before this, the only end-of-run signal was the dispatcher's last
+ *  chat message: `status` showed worker rows and slots, and `gate`'s clear only
+ *  meant "quiet right now", so a finished run and a between-turns run looked
+ *  identical to a watchdog or to the sleep handoff. Written by `fleet
+ *  wait|resume|done` ONLY — a worker's QUESTIONS.md prose never flips it. */
+function runStatePath(config) {
+  return join(config.stateDir, "RUN-STATE.json");
+}
+
+const RUN_STATES = ["active", "waiting-user", "done"];
+
+/** null = no file (an old run: treated as active, displayed as `none`).
+ *  A malformed file is a value, not a crash: dispatch and merge must keep
+ *  working when a hand-edited state file is broken, so the caller gets
+ *  `{ state: "unreadable", error }` and renders it as a warning. */
+export function readRunState(config) {
+  const path = runStatePath(config);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    const state = String(parsed?.state || "");
+    if (!RUN_STATES.includes(state)) {
+      return { state: "unreadable", at: null, error: `state ${JSON.stringify(parsed?.state)} is not ${RUN_STATES.join("|")}` };
+    }
+    return { ...parsed, state };
+  } catch (error) {
+    return { state: "unreadable", at: null, error: error.message };
+  }
+}
+
+/** Same tmp + rename as the registry: a hook or a watchdog reads this file while
+ *  a turn is running, and must never see half a record. */
+export function writeRunState(config, record) {
+  const path = runStatePath(config);
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  renameSync(tmp, path);
+  return path;
+}
+
+function repoMaster(config) {
+  const result = spawnSync("git", ["rev-parse", "--short", "HEAD"], { cwd: config.root, encoding: "utf8" });
+  return result.status === 0 ? (result.stdout || "").trim() : "";
+}
+
+/** `Q2: ...` -> ["Q2"]. Deduped, upper-cased: the id is what a watchdog greps. */
+export function questionsIn(text) {
+  const found = String(text).match(/\bQ\d+\b/gi) || [];
+  return [...new Set(found.map((id) => id.toUpperCase()))];
+}
+
+export function ageLabel(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "?";
+  const minutes = Math.floor(ms / 60000);
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`.replace(" 0m", "");
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`.replace(" 0h", "");
+}
+
+function clockLabel(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  const d = new Date(date);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** The one line `fleet status` prints under `run=`. Four shapes: missing file
+ *  (`none`), explicit active, waiting-user (with its reason), done (with the
+ *  master it was declared on), and unreadable (broken JSON is visible, not
+ *  silently treated as active). */
+function runStateLine(state, lastTurnAt) {
+  if (!state) {
+    const tail = lastTurnAt ? `; last dispatcher turn ${ageLabel(Date.now() - Date.parse(lastTurnAt))} ago` : "";
+    return `fleet: run-state: (none — active or idle${tail})`;
+  }
+  if (state.state === "unreadable") return "fleet: run-state: (unreadable)";
+  const since = state.at && Number.isFinite(Date.parse(state.at))
+    ? ageLabel(Date.now() - Date.parse(state.at)) : "";
+  const master = state.master ? ` (master ${state.master})` : "";
+  if (state.state === "waiting-user") {
+    return `fleet: run-state: WAITING-USER${since ? ` since ${since}` : ""} — ${state.on || "(no --on recorded)"}`;
+  }
+  if (state.state === "done") return `fleet: run-state: DONE at ${state.at ? clockLabel(state.at) : "?"}${master}`;
+  return `fleet: run-state: ACTIVE${since ? ` since ${since}` : ""}${master}`;
+}
+
+function runStateRecord(config, stateName, { on = "", questions = [], note = "", forced = false, dispatcher } = {}) {
+  const record = {
+    version: 1,
+    state: stateName,
+    at: new Date().toISOString(),
+    dispatcher: String(dispatcher ?? process.env.PI_SESSION_ID ?? ""),
+    master: repoMaster(config),
+  };
+  if (stateName === "waiting-user") record.on = on;
+  record.questions = questions;
+  if (note) record.note = note;
+  record.forced = Boolean(forced);
+  return record;
+}
+
+/** The two things that make `wait`/`done` a lie: a report nobody read, and a
+ *  background job the worker still owns. Read from disk only, same predicates
+ *  as `gate`. Slots are NOT here on purpose — a slot is history, not work. */
+function openWork(config, registry, jobs = longrunJobs()) {
+  const reasons = [];
+  for (const worker of registry.workers) {
+    const report = reportInfo(config, worker.name);
+    const acked = Date.parse(worker.ackedAt || "");
+    const sent = Date.parse(worker.lastSentAt || "");
+    const floor = Math.max(Number.isFinite(acked) ? acked : 0, Number.isFinite(sent) ? sent : 0);
+    if (report.mtimeMs > floor) {
+      reasons.push(`${worker.name}: REPORT.md is newer than the last ack/dispatch${report.status ? ` (STATUS: ${report.status})` : ""} — read it, then \`fleet ack ${worker.name}\``);
+    }
+    const live = runningJobsFor(worker, jobs);
+    if (live.length) reasons.push(`${worker.name}: background job ${live.map(jobId).join(", ")} still running`);
+  }
+  return reasons;
+}
+
+/** Soft signs that `wait`/`done` prints but does not refuse on: a slot that
+ *  nobody acted on is audit trail, and old-format lines are pre-task-id history.
+ *  Blocking on them would make every inherited run impossible to close. */
+function slotNotices(config, registry) {
+  const slots = recentSlots(config, 40);
+  const notices = [];
+  const unhandled = unhandledSlots(registry, slots);
+  if (unhandled.length) notices.push(`${unhandled.length} slot event(s) nobody acted on — history, not work`);
+  const legacy = slots.filter((slot) => !slot.taskId).length;
+  if (legacy) notices.push(`${legacy} legacy slot line(s) without a task id (pre-2026-12-13 format)`);
+  return notices;
+}
+
+function printNotices(notices) {
+  for (const notice of notices) console.log(`fleet: note — ${notice}`);
+}
+
+/** `wait`/`resume`/`done` are the dispatcher's own bookkeeping, so a worker
+ *  session must not write them by accident. `--force` exists for the human / the
+ *  experimenter: it is the only writer that is not the registered session. */
+function requireDispatcher(config, registry, flags, action) {
+  const sessionId = String(process.env.PI_SESSION_ID || "");
+  const expected = String(registry.dispatcher?.sessionId || "");
+  if (sessionId && expected && sessionId === expected) return;
+  if (flags.force) {
+    console.log(`fleet: ${action} forced outside the registry dispatcher (PI_SESSION_ID=${sessionId || "unset"}, dispatcher=${expected || "none"})`);
+    return;
+  }
+  fail(`${action} writes the run state and belongs to the dispatcher session `
+    + `(PI_SESSION_ID=${expected || "<none registered>"}, this shell has ${sessionId || "none"}). `
+    + "Pass --force to do it from anywhere (the file records forced: true).");
+}
+
+/** `--force` on `wait`/`done` must carry a reason: a forced state change with no
+ *  note is indistinguishable from an accident in the audit trail. */
+function forcedNote(flags, action) {
+  if (!flags.force) return "";
+  const note = typeof flags.note === "string" ? flags.note.trim() : "";
+  if (!note) fail(`${action} --force needs --note "<why>" — the forced marker is only useful with a reason`);
+  return note;
+}
+
+/** A failed notification is printed and swallowed: the state file is the
+ *  contract, the prompt is a courtesy. Rolling back would turn "nobody was
+ *  told" into "the run is still active", which is the worse lie. */
+async function notifyRunState(config, run, stateName, on, target) {
+  if (!target) return;
+  if (typeof target !== "string") fail("--notify needs a session id");
+  const message = `[fleet] run ${run} is ${stateName}${on ? `: ${on}` : ""}`;
+  try {
+    const payload = await apiRequest(config, "POST", `/api/agent/${target}`, { type: "prompt", message });
+    if (payload?.success === false) throw new Error(`rejected: ${JSON.stringify(payload).slice(0, 200)}`);
+    console.log(`fleet: NOTIFY ${target}${payload?.dryRun ? " (dry-run)" : ""}`);
+  } catch (error) {
+    console.log(`fleet: NOTIFY FAILED -> ${target}: ${error.message} (state file kept)`);
+  }
+}
+
+/** `gate` runs on every Stop, so this file is the run's heartbeat: it says the
+ *  dispatcher had a turn at <at>, what it was blocked by, and which run state
+ *  was in force. A watchdog can watch the mtime instead of the chat. */
+function writeTurnHeartbeat(config, { registry, blockers, unhandled, runState }) {
+  const dir = join(config.stateDir, "scheduler");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "turn.json");
+  const tmp = `${path}.tmp-${process.pid}`;
+  const payload = {
+    at: new Date().toISOString(),
+    run: config.run,
+    dispatcher: String(registry.dispatcher?.sessionId || ""),
+    blockers,
+    unhandled,
+    runState,
+    master: repoMaster(config),
+  };
+  writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  renameSync(tmp, path);
+}
+
+/** New work invalidates "done": a run that receives a dispatch is working again.
+ *  Called after the prompt was accepted, never before — a failed send must not
+ *  flip a finished run back to active. */
+function clearDoneState(config, why) {
+  const current = readRunState(config);
+  if (!current || current.state !== "done") return false;
+  writeRunState(config, runStateRecord(config, "active", {
+    dispatcher: current.dispatcher || process.env.PI_SESSION_ID || "",
+    note: `done cleared: ${why}`,
+  }));
+  console.log(`fleet: run ${config.run} -> active (new work invalidates done)`);
+  return true;
+}
+
 /** One worker's merge gate, read entirely from disk so it works with pi-web down.
  *  Blockers are the four ways a branch is not ready to enter the base: work still
  *  running, work not committed, no commit at all, or a report that does not say
@@ -1215,6 +1434,8 @@ async function cmdSend(config, registry, key, flags, type = "prompt") {
   if (payload.success === false) fail(`${name} rejected the ${type}: ${JSON.stringify(payload).slice(0, 300)}`);
   // New work invalidates "ready to sleep": the gate is per quiet period.
   removeWorkerSleepOk(config, name);
+  // ...and it invalidates "done": a run that just received work is working again.
+  clearDoneState(config, `${type} -> ${name}`);
   const state = await stateOf(config, worker.sessionId);
   console.log(`fleet: ${name} ${type} -> accepted (${stateLabel(state)})${taskId ? ` task=${taskId}` : ""}`);
   // A switch/auto command can re-point the registry while the prompt is in
@@ -1260,6 +1481,62 @@ function cmdAck(config, registry, key) {
   const workers = registry.workers.map((w) => (w.name === worker.name ? withAck(w) : w));
   writeRegistry(config, stampDispatcher({ ...registry, workers }));
   console.log(`fleet: ${worker.name} acked at ${localStamp()} — its current report no longer gates a stop`);
+}
+
+// ---------------------------------------------------------------- run state commands
+
+/** "This run is waiting on a human." The hard refusals are the same two as the
+ *  stop gate; slots are printed as history because a slot is not work. */
+async function cmdWait(config, registry, flags) {
+  const on = typeof flags.on === "string" ? flags.on.trim() : "";
+  if (!on) fail('fleet wait needs --on "<one sentence: what the run is waiting for>"');
+  requireDispatcher(config, registry, flags, "fleet wait");
+  const note = forcedNote(flags, "fleet wait");
+  if (flags.notify === true) fail("--notify needs a session id");
+  const reasons = openWork(config, registry);
+  if (reasons.length) {
+    if (!flags.force) {
+      fail(`cannot mark this run waiting-user while work is open:\n  - ${reasons.join("\n  - ")}\n`
+        + '  read/ack the reports (or let the job finish), or rerun with --force --note "<why>"');
+    }
+    console.log(`fleet: --force overrides ${reasons.length} open item(s):\n  - ${reasons.join("\n  - ")}`);
+  }
+  printNotices(slotNotices(config, registry));
+  const questions = questionsIn(on);
+  writeRunState(config, runStateRecord(config, "waiting-user", { on, questions, note, forced: Boolean(flags.force) }));
+  console.log(`fleet: run ${config.run} -> waiting-user${questions.length ? ` (${questions.join(", ")})` : ""}`);
+  await notifyRunState(config, config.run, "waiting-user", on, flags.notify);
+}
+
+function cmdResume(config, registry, flags) {
+  requireDispatcher(config, registry, flags, "fleet resume");
+  const note = typeof flags.note === "string" ? flags.note.trim() : "";
+  const previous = readRunState(config);
+  // active carries no `on` and no `questions`: the reason for waiting is over,
+  // and a stale reason is worse than none.
+  writeRunState(config, runStateRecord(config, "active", { note, forced: Boolean(flags.force) }));
+  const was = previous?.state && previous.state !== "unreadable" ? ` (was ${previous.state})` : "";
+  console.log(`fleet: run ${config.run} -> active${was}`);
+}
+
+/** "This run is finished." Not permanent: the next accepted dispatch/send flips
+ *  it back to active (see clearDoneState). */
+async function cmdDone(config, registry, flags) {
+  requireDispatcher(config, registry, flags, "fleet done");
+  const note = forcedNote(flags, "fleet done");
+  if (flags.notify === true) fail("--notify needs a session id");
+  const reasons = openWork(config, registry);
+  if (reasons.length) {
+    if (!flags.force) {
+      fail(`cannot mark this run done while work is open:\n  - ${reasons.join("\n  - ")}\n`
+        + '  read/ack the reports (or let the job finish), or rerun with --force --note "<why>"');
+    }
+    console.log(`fleet: --force overrides ${reasons.length} open item(s):\n  - ${reasons.join("\n  - ")}`);
+  }
+  printNotices(slotNotices(config, registry));
+  writeRunState(config, runStateRecord(config, "done", { note, forced: Boolean(flags.force) }));
+  console.log(`fleet: run ${config.run} -> done${flags.force ? " (forced)" : ""}`);
+  await notifyRunState(config, config.run, "done", "", flags.notify);
 }
 
 // ---------------------------------------------------------------- receipts (submit / wake)
@@ -1565,11 +1842,22 @@ function cmdGate(config, registry, flags) {
   // the Stop hook, so this is the last reliable point to publish the gate; any
   // in-flight work, unread report or unhandled slot removes a stale one.
   const unhandled = unhandledSlots(registry, recentSlots(config, 40));
+  const runState = readRunState(config);
+  const stateName = runState?.state || "active";
   if (!config.dryRun && isDispatcherSession(registry)) {
-    if (blockers.length === 0 && needWatch.length === 0 && unhandled.length === 0) {
+    // Every dispatcher turn leaves a heartbeat on disk: a watchdog can tell
+    // "the dispatcher is turning" from "it stopped" without reading the chat.
+    writeTurnHeartbeat(config, { registry, blockers, unhandled: unhandled.length, runState: stateName });
+    const sleepOk = join(config.stateDir, "SLEEP-OK");
+    if (stateName === "done") {
+      // A finished run must not look sleepable: SLEEP-OK means "the dispatcher
+      // may stop and a wake resumes it", which is false once the work is done.
+      // Slots do not enter this decision — done never requires unhandled 0.
+      try { unlinkSync(sleepOk); } catch { /* absent */ }
+    } else if (blockers.length === 0 && needWatch.length === 0 && unhandled.length === 0) {
       writeDirectorSleepOk(config, registry.dispatcher.sessionId);
     } else {
-      try { unlinkSync(join(config.stateDir, "SLEEP-OK")); } catch { /* absent */ }
+      try { unlinkSync(sleepOk); } catch { /* absent */ }
     }
   }
   if (flags.json) {
@@ -1618,6 +1906,14 @@ async function cmdStatus(config, registry, flags) {
   const watch = armedWatch(jobs);
   const orphans = collectOrphans(registry, jobs);
   const handoff = handoffPendingPath(config);
+  const runState = readRunState(config);
+  const dispatcherSessionId = registry.dispatcher?.sessionId || "";
+  const dispatcherState = dispatcherSessionId ? sessionState(running, awaiting, dispatcherSessionId) : null;
+  const lastTurnAt = (() => {
+    const file = String(registry.dispatcher?.sessionFile || "");
+    if (!file || !existsSync(file)) return null;
+    try { return new Date(statSync(file).mtimeMs).toISOString(); } catch { return null; }
+  })();
 
   if (flags.json) {
     console.log(JSON.stringify({
@@ -1629,6 +1925,9 @@ async function cmdStatus(config, registry, flags) {
         sessionFile: registry.dispatcher?.sessionFile || "",
         previousSessions: previousSessionsOf(registry.dispatcher),
       },
+      dispatcherState,
+      lastTurnAt,
+      runState,
       workers: rows,
       orphans,
       handoffPending: handoff,
@@ -1639,13 +1938,15 @@ async function cmdStatus(config, registry, flags) {
     return;
   }
   console.log(`fleet: run=${config.run} (${config.runSource})  ${config.stateDir}`);
+  console.log(runStateLine(runState, lastTurnAt));
   // Both lines sit at the top on purpose: a pending handoff means the registry
   // may point at a session that never took over, and an orphan means a job is
   // running under an address nobody will ever steer again.
   if (handoff) console.log(`HANDOFF pending: ${handoff}`);
   if (orphans.length) console.log(`orphans: ${orphans.length}`);
   const dispatcherId = registry.dispatcher?.sessionId;
-  console.log(`fleet: dispatcher=${dispatcherId ? `${dispatcherId.slice(0, 8)}… (submit wakes this session)` : "(none — run fleet init/dispatch/ack from the dispatcher session)"}`);
+  const turn = lastTurnAt ? `, last turn ${ageLabel(Date.now() - Date.parse(lastTurnAt))} ago` : "";
+  console.log(`fleet: dispatcher=${dispatcherId ? `${dispatcherId.slice(0, 8)}… (submit wakes this session) — ${dispatcherState}${turn}` : "(none — run fleet init/dispatch/ack from the dispatcher session)"}`);
   if (rows.length === 0) {
     console.log(`fleet: no workers registered; pi-web running sessions: ${running.size}`);
     return;
@@ -2032,6 +2333,13 @@ function usage() {
                                                  Exit 1 = yes (the fleet_gate Stop hook
                                                  blocks the turn on that). No pi-web.
   fleet ack <name>                               mark its current report handled
+  fleet wait --on "<what you are waiting for>" [--note] [--notify <id>] [--force]
+                                                 mark this run waiting-user; an unread
+                                                 report or a running job refuses unless
+                                                 --force, and --force needs --note
+  fleet resume [--note]                          mark this run active again (clears on)
+  fleet done [--note] [--notify <id>] [--force]  mark this run done; a later dispatch/send
+                                                 flips it back to active
   fleet report [<name>] [--lines N | --tail N | --grep <re> | --status-only] [--path <file>]
                                                  no name + --path = read any report file
   fleet submit [<name>] --report <abs REPORT.md> [--from <draft>] [--no-wake]
@@ -2095,6 +2403,9 @@ async function main(argv) {
         case "ready": return await cmdReady(config, registry, positional[0], flags);
         case "gate": return cmdGate(config, registry, flags);
         case "ack": cmdAck(config, registry, positional[0]); break;
+        case "wait": await cmdWait(config, registry, flags); break;
+        case "resume": cmdResume(config, registry, flags); break;
+        case "done": await cmdDone(config, registry, flags); break;
         case "report": cmdReport(config, registry, positional[0], flags); break;
         case "submit": return await cmdSubmit(config, positional[0], flags);
         case "wake": return await cmdWake(config, positional[0], flags);
