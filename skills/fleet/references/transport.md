@@ -164,7 +164,7 @@ fleet: dispatcher=33333333… (submit wakes this session)
 
 文本那行只在文件存在时出现，位置在 run 行之后、工人表之前。`--json` 里是顶层 `"handoffPending": "<abs>"`，文件不存在时为 `null`。
 
-**写入方只写在契约里，代码里还没有**：契约说 `extension.ts` 的 pi-web 切换分支在 kickoff 失败时写、换会话成功后删。当前 `extension.ts` 没有这段（`grep -n pending extension.ts` 无命中，只有 `transport.mjs` 在读），kickoff 失败只 `notify` + 返回 `ok:false`。所以现在要验证显示面只能手工造一个文件；换会话失败不会自动留下它。
+**谁写**：`extension.ts` 的 `switchViaPiWeb`（pi-web 逻辑切换）在 kickoff 失败时写这个文件、成功后删掉；写/删走 `harness/sleep/lib/handoff-pending.mjs`（同目录 tmp + rename 原子写，`version: 1` 五字段，`error` 截断 200 字符）。写失败或删失败只 `notify` 一条 warning，不改变切换本身的返回值（kickoff 失败仍是 `ok:false` + `reason: "kickoff failed: …"`）。TUI 分支（`performSwitch` 的 `ctx.newSession` 路径）按契约「可选」**未实现**，不写也不清这个文件。
 
 ## 状态放在哪
 
