@@ -48,11 +48,14 @@ sessionFile          会话文件绝对路径
 | `fleet steer <name> --file\|--message` | `{type:"steer"}` | 当前工具跑完后、下次模型调用前送到 |
 | `fleet follow-up <name>` | `{type:"follow_up"}` | 没有工具调用、没有 steer 时才送 |
 | `fleet abort <name>` | `{type:"abort"}` | 停当前这一轮，会话还在 |
-| `fleet status [--json] [--context]` | `GET /api/agent/running` + 登记表 + 各 `REPORT.md` + `~/.pi/agent/longrun/jobs` + `slots.log` + `HANDOFF.pending` | `running` / `awaiting` / `idle`，`bg=N` 在跑的后台任务（含 `previousSessions` 遗留的），最后一版 STATUS（`~` = 比派活旧），末尾两行：`watch armed` / `NO WATCH ARMED` 与未处理的槽位事件；顶部另有 `orphans: N` / `HANDOFF pending: <path>`（只在命中时出现）。`--json` 额外给 `dispatcher` / `orphans` / `handoffPending` |
+| `fleet status [--json] [--context]` | `GET /api/agent/running` + 登记表 + 各 `REPORT.md` + `~/.pi/agent/longrun/jobs` + `slots.log` + `HANDOFF.pending` + `RUN-STATE.json` | `running` / `awaiting` / `idle`，`bg=N` 在跑的后台任务（含 `previousSessions` 遗留的），最后一版 STATUS（`~` = 比派活旧），末尾两行：`watch armed` / `NO WATCH ARMED` 与未处理的槽位事件；顶部另有 `run-state: …`（见下节）/ `orphans: N` / `HANDOFF pending: <path>`（只在命中时出现），`dispatcher=` 行带 `idle\|running\|awaiting` 与 `last turn <n>m ago`。`--json` 额外给 `dispatcher` / `dispatcherState` / `lastTurnAt` / `runState` / `orphans` / `handoffPending` |
 | `fleet watch [--only a,b] [--settle 45] [--interval 15] [--max 3600]` | 同上，轮询 | 有槽位就退出并打印 `SLOT_FREE` / `SLOT_DIRTY` / `SLOT_IDLE_NO_REPORT` / `SLOT_AWAITING`；`SLOT_BUSY_BG` 不退出，继续等 |
 | `fleet ready [<name>] [--base main] [--json]` | 纯磁盘：`~/.pi/agent/longrun/jobs/*.json` + `git status` + `git rev-list` + `REPORT.md` | 合并闸。全部通过才 `READY`；否则退出码 1 并逐条打印原因（当前会话的 bg 任务是 `background job … still running`，旧会话的是 `orphan: <jobId> from previous session <id>`）。不需要 pi-web 在线 |
-| `fleet ack <name>` | 写 `ackedAt` | 读完/合完一份报告后的结束动作；没有它 `fleet gate` 会一直拦 |
-| `fleet gate [--run <run>] [--json] [--verbose]` | 纯磁盘：registry + `REPORT.md` + longrun jobs | 退出码 1 = 有事等你（`fleet_gate` Stop hook 就靠这个拦回合）。两条判据：未读报告、in flight 但无 armed watch |
+| `fleet ack <name>` | 写 `ackedAt` + `ackedTaskId`/`ackedTaskIds` | 读完/合完一份报告后的结束动作；没有它 `fleet gate` 会一直拦。`ackedTaskIds` 是槽位账本的游标（同时写的那一单的 slot 不再算未处理），上限 10 条 |
+| `fleet wait --on "<一句话>" [--note] [--notify <id>] [--force]` | 纯磁盘：registry + 各 `REPORT.md` + longrun jobs | 写 `RUN-STATE.json` 为 `waiting-user`；未读报告 / in-flight 硬拒，slot 只警告；`--force` 必须带 `--note`；只有 dispatcher 能写。详见「run 级状态」 |
+| `fleet resume [--note] [--force]` | 同上 | 写 `active`，清 `on`/`questions` |
+| `fleet done [--note] [--notify <id>] [--force]` | 同上 | 写 `done`；硬拒与软警告同 `wait`；`--force` 必须带 `--note` 且写 `forced: true`。之后任何成功的 `dispatch`/`send` 自动改回 `active` |
+| `fleet gate [--run <run>] [--json] [--verbose]` | 纯磁盘：registry + `REPORT.md` + longrun jobs；在 dispatcher 会话里另写 `scheduler/turn.json` 心跳 | 退出码 1 = 有事等你（`fleet_gate` Stop hook 就靠这个拦回合）。两条判据：未读报告、in flight 但无 armed watch。`RUN-STATE.json` 为 `done` 时不写 `SLEEP-OK` 并删除旧闸，slot 不参与判定 |
 | `fleet report <name> …` | 读 `REPORT.md` | 默认头 25 行 + `FOR:` / `PENDING:` + STATUS；`FOR:` 与当前单不符会直接标出 |
 | `fleet submit [<name>] --report <abs REPORT.md> [--from <draft>] [--no-wake]` | 读/写 `REPORT.md` + `POST /api/agent/<dispatcher>` | 校验 `FOR:` / `STATUS:`；同一 `taskId`+`FOR`+`STATUS`+内容只叫一次；`VERIFYING` 默认不叫（`--wake-any`）；退出 1 = 报告在盘上但没叫醒 |
 | `fleet wake [<name>] [--report <abs REPORT.md>] [--force]` | 同上，不写报告 | 报告已写好、只差叫醒时用；`--force` 重发同一份 |
@@ -174,6 +177,8 @@ fleet: dispatcher=33333333… (submit wakes this session)
 .fleet/RUN                    # 可选，`fleet init` 写
 .fleet/<run>/fleet.json       # dispatcher{id,sessionId,sessionFile,previousSessions} + 每个工人 {id,name,sessionId,sessionFile,previousSessions,cwd,branch,lastSentAt,lastState,taskId,ackedAt}
 .fleet/<run>/<name>/          # TASK.md / REPORT.md / QUESTIONS.md / ANSWERS.md
+.fleet/<run>/RUN-STATE.json   # run 级状态：active / waiting-user / done（wait/resume/done 写；status/gate 读）
+.fleet/<run>/scheduler/turn.json  # gate 每回合心跳：blockers / unhandled / runState / master
 .fleet/<run>/HANDOFF.pending  # 换会话没交接成功的标志；fleet status 读（写入方见「HANDOFF.pending」）
 .fleet/<run>/slots.log        # 每次 watch 退出追加一行：时刻 / 事件 / 工人 / 摘要
 .fleet/<run>/wakes.log        # 每次 submit/wake 追加一行：时刻 / 工人 / key / STATUS / dispatcher / sent|failed|deferred|self
@@ -185,9 +190,142 @@ REPORT 的 `PENDING:` 行（VERIFYING 时）说明它在等什么。
 
 `run` 的解析顺序：`--run` → `$FLEET_RUN` → `.fleet/RUN` → `PI_SESSION_ID` 前 8 位 → `default`。`--state-dir` 直接指定整个目录，优先于以上全部。
 
-`.fleet/.gitignore`（不存在时创建）忽略 `RUN` 与 `*/fleet.json`；`<run>/.gitignore` 忽略 `fleet.json`。项目想整目录不入库，把 `.fleet/.gitignore` 改成 `*` 即可，脚本不会覆盖已存在的文件。
+`.fleet/.gitignore`（不存在时创建）忽略 `RUN` 与 `*/fleet.json`；`<run>/.gitignore` 忽略 `fleet.json`。项目想整目录不入库，把 `.fleet/.gitignore` 改成 `*` 即可，脚本不会覆盖已存在的文件。`RUN-STATE.json` 与 `scheduler/turn.json` 目前不在忽略列表里（状态文件不是入库物），要整目录跟踪时自己补 `*/RUN-STATE.json` 和 `*/scheduler/turn.json`。
 
 早期版本的 `.fleet/w/<name>/` 是平铺布局，新脚本不读它；旧报告用 `fleet report --path <文件>` 看。
+
+## run 级状态：`RUN-STATE.json` / `wait` / `resume` / `done`
+
+`status` 的工人表和 `gate` 的 clear 只回答「现在有没有活」，不回答「这个 run 结束了没有」——一个回合间隙和一个已完成的 run，从外面看是一样的。`<stateDir>/RUN-STATE.json` 补上这个信号：**只由命令显式写**，不从 `QUESTIONS.md` 散文推断；`status` / `gate` / sleep 快照只读。
+
+- 原子写：同目录 `.tmp-<pid>` + rename（与 `fleet.json` 相同），hook / watchdog 不会读到半份文件。
+- 文件不存在 = `active`，但 `status` 显示 `(none)`，不假装有。旧 run 不需要迁移。
+- 文件坏了（JSON 解析失败，或 `state` 不在枚举里）= `(unreadable)`；`status` / `gate` / `ready` 都不崩、不阻塞派活与合并。
+
+```json
+{
+  "version": 1,
+  "state": "waiting-user",
+  "at": "2026-12-13T07:57:36.233Z",
+  "dispatcher": "demo-dispatcher",
+  "master": "41abda4",
+  "on": "Q2: manual /sleep switch needs /reload or a new session",
+  "questions": ["Q2"],
+  "forced": false
+}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `version` | 目前恒为 `1` |
+| `state` | `active` / `waiting-user` / `done` |
+| `at` | 写入时刻（ISO） |
+| `dispatcher` | 写入时 shell 的 `PI_SESSION_ID`；`--force` 时可能是别处的会话 |
+| `master` | 写入时 `git rev-parse --short HEAD`（`--root` 指向的树；不一定等于 master 分支） |
+| `on` | 只在 `waiting-user` 出现：一句话，说在等什么 |
+| `questions` | 从 `--on` 里提取的 `Q\d+`（去重、大写）；`active`/`done` 为 `[]` |
+| `note` | 可选：`--note`，或自动收尾的原因（`done cleared: <type> -> <name>`） |
+| `forced` | `--force` 写的就是 `true` |
+
+### 三个命令
+
+| 命令 | 写入 | 硬拒绝 | 软警告 |
+|---|---|---|---|
+| `fleet wait --on "<一句话>" [--note] [--notify <id>] [--force]` | `waiting-user` | 有未读报告（`REPORT.md` mtime > max(`ackedAt`,`lastSentAt`)）、有 in-flight（`runningJobsFor` 非空） | 未处理 slot、旧格式（无 taskId）slot 行 |
+| `fleet resume [--note] [--force]` | `active`，清 `on`/`questions` | — | — |
+| `fleet done [--note] [--notify <id>] [--force]` | `done` | 同 `wait` | 同 `wait`；`done` 不要求 unhandled 为 0 |
+
+- 三条都要求 `PI_SESSION_ID === fleet.json.dispatcher.sessionId`；不匹配时拒绝并提示 `--force`（给人 / 实验人员用）。
+- `wait` / `done` 的 `--force` **必须**带 `--note`，文件里 `forced: true`；`resume --force` 不需要 note（它只清状态，不制造新事实）。
+- `--on` 必填；空串 / 纯空白拒绝。
+- **slot 是历史，不是工作**：它们只打印 `fleet: note — …`，从不拒绝。已 ack 的旧 slot、跨天的 `slots.log` 都不会卡住收尾。
+- **`done` 不是永久的**：之后任何一次被 pi-web 接受的 `dispatch` / `send`（以及 `steer` / `follow-up`）把它改回 `active`，`note` 写 `done cleared: <type> -> <name>`。没被接受的发送不改状态。
+- 失败开放：registry 读不到时按现有命令风格报错，不写文件。
+
+实跑（tmp fixture；`--on` 里的 `Q2` 被提取进 `questions`）：
+
+```text
+$ node …/fleet.mjs wait --run demo --root <tmp> --on 'Q2: manual /sleep switch needs /reload or a new session' --note 'wave 4 complete'
+fleet: run demo -> waiting-user (Q2)
+exit=0
+```
+
+硬拒绝与 `--force` 的真实输出：
+
+```text
+$ node …/fleet.mjs wait --run demo --root <tmp> --on "Q3: retry"
+fleet: cannot mark this run waiting-user while work is open:
+  - w1: REPORT.md is newer than the last ack/dispatch (STATUS: DONE) — read it, then `fleet ack w1`
+  read/ack the reports (or let the job finish), or rerun with --force --note "<why>"
+exit=1
+
+$ node …/fleet.mjs done --run demo --root <tmp> --force
+fleet: fleet done --force needs --note "<why>" — the forced marker is only useful with a reason
+exit=1
+```
+
+```text
+$ node …/fleet.mjs resume --run demo --root <tmp> --note "back to work"
+fleet: run demo -> active
+exit=0
+```
+
+### `--notify`
+
+`wait` / `done` 成功后 `POST /api/agent/<id> {type:"prompt", message:"[fleet] run <run> is waiting-user: <on>"}`（`done` 的消息是 `[fleet] run <run> is done`）。通知失败**不回滚**状态文件，只打印一行 `fleet: NOTIFY FAILED -> <id>: … (state file kept)`——「没人被通知」不等于「run 没在等人」。`<id>` 不校验是否在 registry 里；写错就是一条可见的失败。
+
+### `status` 的 run-state 行
+
+在 `run=` 行之后，四种形态（坏文件是第五种）：
+
+```text
+fleet: run-state: WAITING-USER since 6m — Q2: manual /sleep switch needs /reload or a new session
+fleet: run-state: DONE at 15:57 (master 41abda4)
+fleet: run-state: ACTIVE since <1m (master 41abda4)
+fleet: run-state: (none — active or idle; last dispatcher turn 12m ago)
+fleet: run-state: (unreadable)
+```
+
+`dispatcher=` 行同时给出它的运行态与最后一次回合：
+
+```text
+fleet: dispatcher=demo-dis… (submit wakes this session) — idle, last turn 12m ago
+```
+
+`last turn` 取 `dispatcher.sessionFile` 的 mtime；没有 `sessionFile` 就省略。注意它是**最后写入 registry 的那个会话**的 sessionFile——任何不带 `--no-stamp` 的 `send`/`dispatch`/`ack` 都会用调用方的 env 重写 dispatcher 地址。
+
+`status --json` 新增三个顶层字段（旧字段不动）：
+
+```text
+"runState": { "state": "waiting-user", "on": "Q2: …", "at": "…" } | null,
+"dispatcherState": "idle" | "running" | "awaiting" | null,
+"lastTurnAt": "<ISO>" | null
+```
+
+`runState` 就是文件的解析结果（坏文件时 `{"state":"unreadable", …}`）；文件不存在是 `null`；没有 dispatcher 时 `dispatcherState` 为 `null`。
+
+### `scheduler/turn.json`：每回合心跳
+
+`gate` 在 dispatcher 会话里跑时，原子写 `<stateDir>/scheduler/turn.json`：
+
+```json
+{
+  "at": "2026-12-13T07:57:36.497Z",
+  "run": "demo",
+  "dispatcher": "demo-dispatcher",
+  "blockers": [],
+  "unhandled": 0,
+  "runState": "waiting-user",
+  "master": "41abda4"
+}
+```
+
+- `at` 是这一回合的心跳时刻；watchdog 看它的 mtime 就知道调度停了没有，不需要读聊天记录。
+- `blockers` / `unhandled` 是这一回合 gate 的真实输入（`blockers` 就是 gate 打到 stderr 的同样字符串）。
+- `runState` 取 RUN-STATE.json 的 `state`；文件不存在时写 `active`，坏文件时写 `unreadable`。
+- 心跳写失败被吞掉：遥测不能拖垮回合。
+- `runState === "done"`：gate **不写** `SLEEP-OK` 并删除已存在的，slot 不参与判定；done 本身不会让 gate 变红。但如果还有未读报告（例如 `done --force` 之后又到了一份），那条 blocker 照旧 exit 1。
+- `runState === "waiting-user"`：`SLEEP-OK` 仍按原条件（无未读报告、无 in-flight、无未处理 slot）决定——等人不是「有活」。
 
 ## 槽位判据
 

@@ -321,6 +321,34 @@ node $S gate
 
 **判据**：没有 `SLEEP-OK` 只 defer，不切会话；自动每天最多 1 次（手动 `--prepare` 也算当天一次）；`apply` 仍然要人写审批文件。配置、marker 命令和 19 条离线断言 + 12 条 pi-web helper 断言的说明在 `harness/sleep/README.md`。
 
+## run 收尾：`fleet wait` / `fleet done`
+
+派活和 `gate` 只回答「现在有没有活」。整轮实验/项目**结束**时，这个事实要显式写下来：否则外部（人、看门狗、sleep 交接）看到的只是「调度不再说话」，而这和「调度正在两个回合之间」一模一样。三个命令写 `<state-dir>/RUN-STATE.json`：
+
+| 情况 | 命令 | 文件里 |
+|---|---|---|
+| 还有要用户拍板的决定 | `fleet wait --on "Q2: ..."` | `state: waiting-user`，`on` 一句话，`questions: ["Q2"]` |
+| 全部做完、报告都收了 | `fleet done` | `state: done` |
+| 两个都不做 | — | 文件缺失 = `active`；`status` 显 `(none)` |
+
+**两者都不做 = idle-unmarked**：可观察的异常，不是正常状态。收工前要么 `wait`，要么 `done`。
+
+- 硬拒绝：还有未读报告（`REPORT.md` 比 `ackedAt` 与 `lastSentAt` 都新）、还有 in-flight 后台任务。slot 是历史不是工作，只警告。
+- `--force` 给人 / 实验人员用；`wait` / `done` 的 `--force` 必须带 `--note`，文件里 `forced: true`。
+- `done` 会被下一次成功的 `dispatch` / `send` 自动改回 `active`；「做完」不是锁。
+- **不要从 `QUESTIONS.md` 的散文推断状态。** 状态只由命令写；读 `QUESTIONS.md` 只是读内容。
+- 看一眼：`fleet status` 的第二行就是 `run-state: ...`。
+
+**给看门狗（脚本/人）的判据——读文件，不读聊天：**
+
+| 文件 | 看什么 | 结论 |
+|---|---|---|
+| `<state-dir>/RUN-STATE.json` | `state` / `on` / `at` | `waiting-user` 且 `at` 长时间不变 = 在等人；`done` = 收尾；文件缺失 = idle-unmarked |
+| `<state-dir>/scheduler/turn.json` | `at`（mtime 也行）/ `blockers` / `unhandled` | `at` 不再更新 = dispatcher 停了；`blockers` 非空 = 它上一回合被这些事拦住 |
+| 两者合起来 | 文件缺失，且 `turn.json` 的 `at` 也停了超过阈值 | 调度中途停了且没留话——要人介入的那种异常 |
+
+`RUN-STATE.json` 坏掉时 `status` 显 `(unreadable)`，不阻塞任何命令；sleep 的 HANDOFF 快照会把它写成 `{"state":"unreadable"}`。字段、`--notify` 与 `scheduler/turn.json` 的细节在 `references/transport.md` 的「run 级状态」。
+
 ## 计划与验收（调度侧）
 
 `.fleet/<run>/scheduler/` 归调度所有；transport 只读写 `fleet.json` 与工人目录，两边不写对方的文件。
