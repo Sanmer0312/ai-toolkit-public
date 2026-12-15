@@ -8,9 +8,14 @@ Two refusals:
    of the 2026-11-15 incident: the model wrote tomorrow's date as "today" while
    annotating a decision that had just been taken.
 2. APPROVED WITHOUT A MATCHING RECEIPT. Writing `Status: Approved` into a GDD
-   whose content hash no longer matches its review receipt is refused: the
-   revision was never reviewed. Uses the repository's own
-   `.claude/scripts/review-receipts.sh check`, when that script exists.
+   whose content hash no longer matches its review receipt used to be refused.
+   Since 2026-12-15 it is only reported (`stderr`), because the repository's own
+   rule moved: `.claude/rules/design-change-discipline.md` §0 replaces
+   "review, then mark Approved" with "get authorisation, edit, leave a trail".
+   A refusal would contradict that rule and drive authors to leave a stale
+   `In Review` rather than say what they mean — the contradiction that
+   `.claude/docs/rules-reference.md` calls worse than either instruction alone.
+   The observation is kept: "nobody reviewed this version" is still true.
 
 One narrower refusal follows, for the always-loaded memory file:
 
@@ -184,12 +189,13 @@ def check_approved(payload: dict, texts: list[tuple[str, str]], path: str, cwd: 
             break
     if verdict in ("UNCHANGED", None):
         return  # no verdict means the checker did not speak about this file
-    block(
-        "诚实性闸门（write）：拒绝在未被评审的修订上写 `Status: Approved`。\n"
-        f"`review-receipts.sh check {os.path.basename(receipt)} {rel}` 报 {verdict}——"
-        "当次内容与上一次评审记下的哈希不一致，这次修订没人复核过。\n"
-        "可做的三件事：① 先跑 `/design-review` 再标 Approved；② 保持 In Review / Needs Revision；"
-        "③ 若这次只是日期、错字这类非设计改动，说明清楚并保持原状态。"
+    # Advisory, not a refusal — see the module docstring, point 2. The question
+    # ("did anyone look at this version?") is still worth seeing; it just no
+    # longer decides whether the write happens.
+    sys.stderr.write(
+        f"write_guard: {verdict} — 这一版没有复审回执（{os.path.basename(receipt)}）。\n"
+        "若本次改动已有用户授权，在 design/decisions.md 留一行即可标 Approved；"
+        "否则保持 In Review。已允许写入。\n"
     )
 
 
