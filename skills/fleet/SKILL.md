@@ -290,7 +290,7 @@ node $S send w01 --message "按 ANSWERS.md 继续，从断点接着做，不要�
 三个容易混的点：
 
 1. **两个信号量的是不同东西。** `compactions` 是累计历史压力（这个会话被压过几次），`contextPercent` 是当前容量（现在装了多少）。不能互相替代，也不要把「3 单 / 60%」和「2 次 compaction」合并成一个条件——前者是调度看的手工判据，后者是扩展读的自动触发。
-2. **不管触发信号是哪个，换会话走同一个交接流程。** 手动 `/sleep switch` 与自动 `/sleep auto` 都调 `performSwitch`：HANDOFF + `fleet-adopt` + `SLEEP-DONE` 退役旧会话，不是两套流程；`fleet new --force` 是唯一不走交接的手工换上下文路径。契约见 `C:\Users\25082\Documents\ai-toolkit\experiments\蜂群工作架构和harness自优化\fleet-experiment-2026-12-13\INTERFACE.md` §5–§7。
+2. **不管触发信号是哪个，换会话走同一个交接流程。** 手动 `/sleep switch` 与自动 `/sleep auto` 都调 `performSwitch`：HANDOFF + `fleet-adopt` + `SLEEP-DONE` 退役旧会话，不是两套流程；`fleet new --force` 是唯一不走交接的手工换上下文路径。契约见私有仓 `experiments/蜂群工作架构和harness自优化/fleet-experiment-2026-12-13/INTERFACE.md` §5–§7。
 3. **工人侧扩展已随用户级注册加载（实测待补）。** 2026-12-13 起 sleep 扩展注册在 `~/.pi/agent/settings.json`，用户级对所有会话生效；pi-web 不认项目级 `.pi/settings.json`，所以不再依赖 worktree 里的文件。工人会话现在也会加载扩展，2 次 compaction 的自动睡眠在代码上对工人可用；但还没有在真实工人会话里跑过完整链，标「已加载 / 未实测」。
 
 其余复用判断：下一单不相关（不同模块、不同技术栈）时不要复用，直接新建工人。换会话不等于换树：用 `--cwd <原 worktree>`，不要 `--worktree` 新建一棵。

@@ -79,7 +79,7 @@ sessionFile          会话文件绝对路径
 
 ## 身份：id、previousSessions、orphans
 
-契约真源：`C:\Users\25082\Documents\ai-toolkit\experiments\蜂群工作架构和harness自优化\fleet-experiment-2026-12-13\INTERFACE.md` §1–§4。这里只写怎么用、输出长什么样。
+契约真源（私有仓）：`experiments/蜂群工作架构和harness自优化/fleet-experiment-2026-12-13/INTERFACE.md` §1–§4。这里只写怎么用、输出长什么样。
 
 `fleet.json` 里每个条目都有一个或一组地址：
 
@@ -149,7 +149,7 @@ fleet ready: 1/1 not ready — do not merge, and do not commit in the worker's w
 
 ## HANDOFF.pending
 
-契约真源：`C:\Users\25082\Documents\ai-toolkit\experiments\蜂群工作架构和harness自优化\fleet-experiment-2026-12-13\INTERFACE.md` §6。文件是 `<stateDir>/HANDOFF.pending`，表示「上一次换会话没交接成功」。
+契约真源（私有仓）：`experiments/蜂群工作架构和harness自优化/fleet-experiment-2026-12-13/INTERFACE.md` §6。文件是 `<stateDir>/HANDOFF.pending`，表示「上一次换会话没交接成功」。
 
 ```json
 { "version": 1, "newSessionId": "<id>", "handoffPath": "<abs>", "at": "<ISO>", "error": "<short>" }
